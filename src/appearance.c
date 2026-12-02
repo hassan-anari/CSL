@@ -16,6 +16,7 @@
  */
 #include "ls_win.h"
 
+#include <objbase.h>
 #include <dwmapi.h>
 #include <string.h>
 

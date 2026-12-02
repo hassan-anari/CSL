@@ -23,7 +23,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configure (resolves the pinned CUI commit)
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DLS_ANALYZE=ON
@@ -72,7 +72,7 @@ jobs:
           Get-Content "$pkg/SHA256SUMS.txt", dist/LangSwitch-Windows-x64.zip.sha256
 
       - name: Upload the portable application
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: LangSwitch-Windows-x64
           path: dist/LangSwitch-Windows-x64/
@@ -80,7 +80,7 @@ jobs:
 
       - name: Upload test evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: test-evidence
           path: |
