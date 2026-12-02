@@ -12,6 +12,13 @@ to any enabled layout with one click, without taking keyboard focus.
           ╰─────────────────╯
 ```
 
+Screen captures of the real `LangSwitch.exe` on the GitHub Actions Windows desktop (100% scale,
+English, Persian, US-Dvorak and German enabled, dark theme, default blue accent):
+
+| Idle, EN active | Idle, after Persian was chosen elsewhere | Hover | After clicking EN1 |
+|---|---|---|---|
+| ![idle](docs/images/app-idle.png) | ![idle FA](docs/images/app-idle-fa.png) | ![hover](docs/images/app-hover.png) | ![after click](docs/images/app-after-click.png) |
+
 - Pure C99, [CUI](https://github.com/yappologistic/CUI) for drawing and interaction, Win32 for
   everything else. No C++, .NET, runtimes, network access, hooks or injected code.
 - One portable `LangSwitch.exe`, statically linked against the C runtime. No installer.
@@ -135,8 +142,30 @@ named mutex (`Local\…`) keeps one instance; a second start asks the first to s
 | `ui` | The real capsule drawn by CUI's software renderer: transparent corners and premultiplied alpha at 5 DPI levels, accent fill, accent change, light/dark, text contrast, hover timing, idle with no redraw and no timer, reduced motion, switch animation, unknown layout, click mapping, 3–4 layouts, high contrast |
 | `native` | Real windows and processes: enumeration and labels, US vs. US-Dvorak, layout unload/reload, destroyed targets, switching another process's layout and typing a Persian letter afterwards without refocusing, per-app layouts, a target that rejects requests, overlay styles, hit testing of corners, click without focus loss, startup registry round trip, tray add/remove, and the real `LangSwitch.exe` (startup time, top-center position, single instance, external-change latency, click switching, idle CPU, memory, handles, graceful exit) |
 
-Measured values are printed in the CI log (`test-evidence` artifact holds the full log, UI
-previews and screen captures). See the pull request description for the numbers of a given run.
+Measured values are printed in the CI log (the `test-evidence` artifact holds the full log, UI
+previews and screen captures).
+
+### Measurements
+
+From CI run 46929173726 (GitHub `windows-2022` runner, 4 logical processors, 100% scale), on the
+real executable unless noted:
+
+| Metric | Target | Measured |
+|---|---|---|
+| Executable size | < 1 MB | 388,096 bytes (379 KB), static CRT |
+| Runtime dependencies | none | Windows system DLLs only (user32, gdi32, shell32, shcore API set, advapi32, comctl32, dwmapi, kernel32) |
+| Startup to visible overlay | < 500 ms | 31 ms |
+| Working set (idle) | < 15 MB | 13.55 MB (private 5.25 MB) |
+| Idle CPU over 10 s | < 0.1% | 0.0 ms CPU time (0.0000%) |
+| External change shown on screen | < 200 ms | 94–125 ms across runs (100 ms poll + one frame) |
+| Click to verified switch in target | < 200 ms | 15 ms (from mouse up); 15–16 ms for a direct request |
+| Hover fade | ~150 ms | reaches 95% at 133 ms, settled at 300 ms (CUI spring, `ui` test) |
+| Accent pill slide | short | settles in ~430 ms (spring tail; visually done much earlier) |
+| Handles | | 171 handles, 12 GDI, 9 USER objects |
+
+The runner has "Animation effects" turned off, so in the real-app run the hover and pill changes
+snap (reduced motion is respected); the animated timings come from the `ui` suite. Results on a
+desktop PC will differ; they were not measured there.
 Desktop-dependent tests report **NOT RUN** when the runner's desktop does not allow them; they are
 never counted as passed.
 
