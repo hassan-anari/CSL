@@ -541,6 +541,7 @@ TEST(real_app_lifecycle_and_measurements) {
         int w = r.right - r.left, h = r.bottom - r.top;
         /* sample beside the label in the second segment (index of FA unknown: sample all segments' left edges) */
         POINT samples[LS_MAX_LAYOUTS];
+        memset(samples, 0, sizeof samples);
         int n = 0;
         ls_layout_list l;
         ls_kb_enumerate(&l);
