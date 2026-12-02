@@ -103,6 +103,8 @@ static bool start_child(child *c, const wchar_t *title, bool reject) {
     swprintf(cmd, MAX_PATH * 2, L"\"%s\" --target \"%s\"%s", exe, title, reject ? L" --reject" : L"");
     STARTUPINFOW si = { sizeof si };
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &c->pi)) return false;
+    CloseHandle(c->pi.hThread);           /* only the process handle is kept */
+    c->pi.hThread = NULL;
     AllowSetForegroundWindow(c->pi.dwProcessId);
     WaitForInputIdle(c->pi.hProcess, 5000);
     for (int i = 0; i < 200 && !c->hwnd; i++) { c->hwnd = FindWindowW(TARGET_CLASS, title); if (!c->hwnd) Sleep(10); }
@@ -114,7 +116,6 @@ static void stop_child(child *c) {
     if (c->pi.hProcess) {
         if (WaitForSingleObject(c->pi.hProcess, 3000) != WAIT_OBJECT_0) TerminateProcess(c->pi.hProcess, 1);
         CloseHandle(c->pi.hProcess);
-        CloseHandle(c->pi.hThread);
     }
     memset(c, 0, sizeof *c);
 }
@@ -459,7 +460,10 @@ static bool launch_app(PROCESS_INFORMATION *pi) {
     wchar_t cmd[MAX_PATH * 2];
     swprintf(cmd, MAX_PATH * 2, L"\"%s\"", g_app);
     STARTUPINFOW si = { sizeof si };
-    return CreateProcessW(g_app, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi) != 0;
+    if (!CreateProcessW(g_app, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi)) return false;
+    CloseHandle(pi->hThread);
+    pi->hThread = NULL;
+    return true;
 }
 
 static HWND find_overlay_of(DWORD pid) {
@@ -481,8 +485,9 @@ TEST(real_app_lifecycle_and_measurements) {
     wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
 
     PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
     double t0 = now_ms();
-    CHECK(launch_app(&pi));
+    if (!launch_app(&pi)) { CHECK(!"LangSwitch.exe did not start"); stop_child(&c); return; }
     HWND ov = NULL;
     while (now_ms() - t0 < 5000) {
         ov = find_overlay_of(pi.dwProcessId);
@@ -492,7 +497,7 @@ TEST(real_app_lifecycle_and_measurements) {
     double startup = now_ms() - t0;
     CHECK(ov && IsWindowVisible(ov));
     printf("    startup to visible overlay: %.0f ms\n", startup);
-    if (!ov) { TerminateProcess(pi.hProcess, 1); stop_child(&c); return; }
+    if (!ov) { TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); stop_child(&c); return; }
 
     LONG_PTR ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);
     CHECK((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED)) ==
@@ -510,12 +515,15 @@ TEST(real_app_lifecycle_and_measurements) {
 
     /* second instance exits at once and leaves one overlay */
     PROCESS_INFORMATION pi2;
+    memset(&pi2, 0, sizeof pi2);
     CHECK(launch_app(&pi2));
+    if (pi2.hProcess) {
     CHECK(WaitForSingleObject(pi2.hProcess, 5000) == WAIT_OBJECT_0);
     DWORD code2 = 1;
     GetExitCodeProcess(pi2.hProcess, &code2);
     CHECK(code2 == 0);
-    CloseHandle(pi2.hProcess); CloseHandle(pi2.hThread);
+    CloseHandle(pi2.hProcess);
+    }
     CHECK(find_overlay_of(pi.dwProcessId) == ov);
 
     pump(1500);
@@ -616,7 +624,7 @@ TEST(real_app_lifecycle_and_measurements) {
     CHECK(code == 0);
     CHECK(find_overlay_of(pi.dwProcessId) == NULL);
     if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
     stop_child(&c);
 }
 
