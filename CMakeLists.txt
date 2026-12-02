@@ -78,6 +78,11 @@ if(NOT MSVC)
 endif()
 ls_warnings(ls_logic)
 
+# The English/Persian correction engine: pure C, unit tested everywhere.
+add_library(ls_correct STATIC src/keymap.c src/lexicon.c src/correct.c)
+target_include_directories(ls_correct PUBLIC include)
+ls_warnings(ls_correct)
+
 add_library(ls_ui STATIC src/ui.c)
 target_link_libraries(ls_ui PUBLIC ls_logic cui)
 ls_warnings(ls_ui)
@@ -86,7 +91,7 @@ if(WIN32)
     enable_language(RC)
     add_library(ls_win STATIC src/keyboard.c src/window.c src/appearance.c src/tray.c)
     target_include_directories(ls_win PUBLIC include)
-    target_link_libraries(ls_win PUBLIC ls_ui user32 gdi32 shell32 shcore advapi32 comctl32 ole32 dwmapi psapi)
+    target_link_libraries(ls_win PUBLIC ls_ui ls_correct user32 gdi32 shell32 shcore advapi32 comctl32 ole32 dwmapi psapi)
     target_compile_definitions(ls_win PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     ls_warnings(ls_win)
 

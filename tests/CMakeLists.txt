@@ -16,6 +16,11 @@ ls_warnings(test_ui)
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/ui-previews)
 add_test(NAME ui COMMAND test_ui ${LS_TEST_FONT} ${CMAKE_BINARY_DIR}/ui-previews)
 
+add_executable(test_correct test_correct.c)
+target_link_libraries(test_correct PRIVATE ls_correct)
+ls_warnings(test_correct)
+add_test(NAME correct COMMAND test_correct ${PROJECT_SOURCE_DIR}/data/lexicon.bin)
+
 if(WIN32)
     # Native integration: real windows, real keyboard layouts, separate process.
     add_executable(test_native test_native.c)
