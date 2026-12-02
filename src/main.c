@@ -47,6 +47,7 @@
 /* Automatic smart correction stays locked until the independent accuracy
  * evaluation (docs/accuracy-report.md) meets its acceptance targets. */
 #define LS_AUTO_GATE_PASSED 0
+static bool g_auto_gate = LS_AUTO_GATE_PASSED;   /* a variable, so the code paths stay compiled and analyzed */
 
 typedef struct ls_pending {
     bool active;
@@ -541,7 +542,7 @@ static void ls__tray_command(int cmd, const wchar_t *app) {
     case LS_CMD_SMART_OFF: g.prefs.smart = LS_SMART_OFF; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
     case LS_CMD_SMART_SUGGEST: g.prefs.smart = LS_SMART_SUGGEST; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
     case LS_CMD_SMART_AUTO:
-        if (LS_AUTO_GATE_PASSED) { g.prefs.smart = LS_SMART_AUTO; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); }
+        if (g_auto_gate) { g.prefs.smart = LS_SMART_AUTO; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); }
         break;
     case LS_CMD_PAUSE_APP: if (app && app[0]) { ls_prefs_toggle_excluded(&g.prefs, app); ls_prefs_save(&g.prefs); } break;
     case LS_CMD_EXIT: DestroyWindow(g.tray); break;
@@ -559,7 +560,7 @@ static void ls__tray_menu(HWND hwnd) {
     st.overlay_visible = g.want_visible;
     st.startup_enabled = ls_startup_enabled();
     st.smart_mode = (int)g.prefs.smart;
-    st.auto_available = LS_AUTO_GATE_PASSED != 0;
+    st.auto_available = g_auto_gate;
     st.app = app;
     st.app_paused = ls_prefs_is_excluded(&g.prefs, app);
     st.note = note;
@@ -733,7 +734,7 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     ls_prefs_load(&g.prefs);
-    if (g.prefs.smart == LS_SMART_AUTO && !LS_AUTO_GATE_PASSED) g.prefs.smart = LS_SMART_SUGGEST;
+    if (g.prefs.smart == LS_SMART_AUTO && !g_auto_gate) g.prefs.smart = LS_SMART_SUGGEST;
     ls__smart_apply_mode();
     g.hotkey_fix = RegisterHotKey(g.tray, LS_HOTKEY_FIX, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != 0;
     g.hotkey_undo = RegisterHotKey(g.tray, LS_HOTKEY_UNDO, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_BACK) != 0;

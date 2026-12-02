@@ -936,6 +936,205 @@ TEST(edit_typing_produces_win_events) {
     stop_child(&c);
 }
 
+/* ---- correction through the real LangSwitch.exe ---- */
+
+static void send_hotkey(WORD vk) {
+    INPUT in[6];
+    memset(in, 0, sizeof in);
+    WORD keys[3] = { VK_CONTROL, VK_MENU, vk };
+    for (int i = 0; i < 3; i++) { in[i].type = INPUT_KEYBOARD; in[i].ki.wVk = keys[i]; }
+    for (int i = 0; i < 3; i++) { in[3 + i].type = INPUT_KEYBOARD; in[3 + i].ki.wVk = keys[2 - i]; in[3 + i].ki.dwFlags = KEYEVENTF_KEYUP; }
+    SendInput(6, in, sizeof in[0]);
+}
+
+static void type_text(const wchar_t *s) {
+    for (; *s; s++) {
+        INPUT in[2];
+        memset(in, 0, sizeof in);
+        in[0].type = in[1].type = INPUT_KEYBOARD;
+        in[0].ki.wScan = in[1].ki.wScan = *s;
+        in[0].ki.dwFlags = KEYEVENTF_UNICODE; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof in[0]);
+        pump(25);
+    }
+}
+
+static bool wait_text(child *c, const wchar_t *want, double timeout, double *ms) {
+    double t0 = now_ms();
+    wchar_t buf[512];
+    while (now_ms() - t0 < timeout) {
+        edit_get(c, buf, 512);
+        if (!wcscmp(buf, want)) { if (ms) *ms = now_ms() - t0; return true; }
+        pump(5);
+    }
+    return false;
+}
+
+static bool island_box(HWND ov, RECT *screen) {
+    RECT wr, box;
+    if (!GetWindowRect(ov, &wr) || GetWindowRgnBox(ov, &box) == ERROR) return false;
+    screen->left = wr.left + box.left; screen->right = wr.left + box.right;
+    screen->top = wr.top + box.top; screen->bottom = wr.top + box.bottom;
+    return true;
+}
+
+TEST(real_app_correction) {
+    if (!g_app) { NOT_RUN("real_app_correction", "LangSwitch.exe path not given"); return; }
+    /* Smart correction on (Suggestions), as the tray menu would set it; restored afterwards. */
+    DWORD old = 0, bytes = sizeof old;
+    bool had = RegGetValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", RRF_RT_REG_DWORD, NULL, &old, &bytes) == ERROR_SUCCESS;
+    DWORD one = 1;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &one, sizeof one);
+
+    child c;
+    CHECK(start_child(&c, L"LangSwitch target C", false));
+    pump(200);
+    if (!make_foreground(c.hwnd)) { NOT_RUN("real_app_correction", "no interactive foreground"); stop_child(&c); goto restore; }
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!launch_app(&pi)) { CHECK(!"LangSwitch.exe did not start"); stop_child(&c); goto restore; }
+    HWND ov = NULL;
+    for (int i = 0; i < 300 && !(ov && IsWindowVisible(ov)); i++) { ov = find_overlay_of(pi.dwProcessId); pump(10); }
+    CHECK(ov != NULL);
+    make_foreground(c.hwnd);
+    RECT r;
+    GetWindowRect(ov, &r);
+    int w = r.right - r.left;
+#define SHOT2(name) save_screen(name, r.left - 100, r.top, w + 200, 170)
+    SetCursorPos(r.left - 50, 600);
+    pump(500);
+
+    /* manual: Ctrl+Alt+Space on a selection inside larger text */
+    edit_set(&c, L"hello sghl lk world", 6, 13);
+    double ms = 0;
+    send_hotkey(VK_SPACE);
+    bool fixed = wait_text(&c, L"hello \u0633\u0644\u0627\u0645 \u0645\u0646 world", 2000, &ms);
+    CHECK(fixed);
+    printf("    Ctrl+Alt+Space: selection corrected %.0f ms after the shortcut\n", ms);
+    CHECK(wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL));
+    CHECK(GetForegroundWindow() == c.hwnd);
+    pump(250);
+    GetWindowRect(ov, &r); w = r.right - r.left;
+    SHOT2("app-result-corrected");
+    /* Instant Undo */
+    pump(1800);
+    send_hotkey(VK_BACK);
+    CHECK(wait_text(&c, L"hello sghl lk world", 2000, NULL));
+    CHECK(wait_layout(c.pi.dwThreadId, g_en, 1500, NULL));
+    pump(1800);
+
+    /* smart: type a wrong-layout phrase; one aggregated suggestion appears */
+    edit_set(&c, L"", 0, 0);
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    type_text(L"sghl lk nhvl thvsd ld k,dsl ");
+    pump(1500);
+    GetWindowRect(ov, &r); w = r.right - r.left;
+    SHOT2("app-suggestion-aggregated");
+    wchar_t buf[512];
+    edit_get(&c, buf, 512);
+    CHECK(!wcscmp(buf, L"sghl lk nhvl thvsd ld k,dsl "));     /* suggestion mode: untouched */
+    RECT box;
+    if (island_box(ov, &box) && box.bottom - box.top > 60) {
+        click_at(box.right - 12 - 30, box.bottom - 10 - 14);       /* Apply */
+        CHECK(wait_text(&c, L"\u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 \u0641\u0627\u0631\u0633\u06CC \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u0645 ", 2000, &ms));
+        printf("    suggestion applied %.0f ms after the click\n", ms);
+        CHECK(wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL));
+        CHECK(GetForegroundWindow() == c.hwnd);
+        pump(300);
+        SHOT2("app-after-apply");
+    } else {
+        CHECK(!"no suggestion surface appeared");
+    }
+    SetCursorPos(r.left - 50, 600);
+    pump(1800);
+
+    /* mixed selection: a preview, then Dismiss leaves the text alone */
+    edit_set(&c, L"sghl lk hello", 0, 13);
+    send_hotkey(VK_SPACE);
+    pump(700);
+    GetWindowRect(ov, &r); w = r.right - r.left;
+    SHOT2("app-suggestion-mixed");
+    if (island_box(ov, &box) && box.bottom - box.top > 60) {
+        click_at(box.right - 12 - 68 - 6 - 40, box.bottom - 10 - 14);   /* Dismiss */
+        pump(400);
+    }
+    edit_get(&c, buf, 512);
+    CHECK(!wcscmp(buf, L"sghl lk hello"));
+
+    /* Notepad on the runner, if present */
+    {
+        wchar_t np[MAX_PATH];
+        GetWindowsDirectoryW(np, MAX_PATH);
+        wcscat(np, L"\\notepad.exe");
+        STARTUPINFOW si = { sizeof si };
+        PROCESS_INFORMATION npi;
+        if (GetFileAttributesW(np) != INVALID_FILE_ATTRIBUTES && CreateProcessW(np, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &npi)) {
+            WaitForInputIdle(npi.hProcess, 5000);
+            HWND top = NULL, ed = NULL;
+            for (int i = 0; i < 200 && !ed; i++) {
+                top = FindWindowW(L"Notepad", NULL);
+                if (top) { ed = FindWindowExW(top, NULL, L"Edit", NULL); if (!ed) ed = FindWindowExW(top, NULL, L"RichEditD2DPT", NULL); }
+                pump(20);
+            }
+            if (ed && make_foreground(top)) {
+                SendMessageW(ed, WM_SETTEXT, 0, (LPARAM)L"Notepad: sghl lk nhvl");
+                SendMessageW(ed, EM_SETSEL, 9, 21);
+                send_hotkey(VK_SPACE);
+                wchar_t nb[128] = L"";
+                double t0 = now_ms();
+                while (now_ms() - t0 < 2000) { SendMessageW(ed, WM_GETTEXT, 128, (LPARAM)nb); if (wcscmp(nb, L"Notepad: sghl lk nhvl")) break; pump(10); }
+                printf("    Notepad (%s): %s\n", ed ? "edit found" : "-", !wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645") ? "corrected" : "not corrected");
+                CHECK(!wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645"));
+                pump(300);
+                GetWindowRect(ov, &r); w = r.right - r.left;
+                SHOT2("app-notepad-corrected");
+            } else {
+                printf("    Notepad: window or edit control not found\n");
+            }
+            TerminateProcess(npi.hProcess, 0);
+            CloseHandle(npi.hProcess); CloseHandle(npi.hThread);
+        } else {
+            printf("    Notepad: not available on this machine\n");
+        }
+    }
+#undef SHOT2
+    {
+        PROCESS_MEMORY_COUNTERS_EX pmc;
+        memset(&pmc, 0, sizeof pmc);
+        pmc.cb = sizeof pmc;
+        GetProcessMemoryInfo(pi.hProcess, (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc);
+        FILETIME a0, b0, k0, u0, k1, u1;
+        GetProcessTimes(pi.hProcess, &a0, &b0, &k0, &u0);
+        Sleep(10000);
+        GetProcessTimes(pi.hProcess, &a0, &b0, &k1, &u1);
+        ULONGLONG cpu = (((ULONGLONG)k1.dwHighDateTime << 32 | k1.dwLowDateTime) - ((ULONGLONG)k0.dwHighDateTime << 32 | k0.dwLowDateTime)) +
+                        (((ULONGLONG)u1.dwHighDateTime << 32 | u1.dwLowDateTime) - ((ULONGLONG)u0.dwHighDateTime << 32 | u0.dwLowDateTime));
+        SYSTEM_INFO sy;
+        GetSystemInfo(&sy);
+        printf("    smart mode on, after use: working set %.2f MB (private %.2f MB); idle CPU over 10 s %.1f ms = %.4f%%\n",
+               pmc.WorkingSetSize / 1048576.0, pmc.PrivateUsage / 1048576.0, cpu / 10000.0, cpu / 10000.0 / 10000.0 * 100.0 / sy.dwNumberOfProcessors);
+        CHECK(pmc.WorkingSetSize < 30u * 1024 * 1024);
+    }
+    {
+        HWND tray = NULL;
+        while ((tray = FindWindowExW(NULL, tray, L"LangSwitch.Tray", NULL)) != NULL) {
+            DWORD p = 0;
+            GetWindowThreadProcessId(tray, &p);
+            if (p == pi.dwProcessId) break;
+        }
+        if (tray) PostMessageW(tray, WM_CLOSE, 0, 0);
+        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+    }
+    stop_child(&c);
+restore:
+    if (had) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
+    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 3 && wcscmp(argv[1], L"--target") == 0)
         return run_target(argv[2], argc >= 4 ? argv[3] : NULL);
@@ -978,6 +1177,7 @@ int wmain(int argc, wchar_t **argv) {
     RUN(smart_suggestion_on_native_edit);
     RUN(edit_typing_produces_win_events);
     RUN(real_app_lifecycle_and_measurements);
+    RUN(real_app_correction);
     printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");
     g_not_run++;
     printf("\n%d not run\n", g_not_run);

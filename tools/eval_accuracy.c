@@ -46,7 +46,7 @@ static long evals;
 static const ls_keymap *EN[2], *FA[2];
 
 static void norm(const char *s, char *out, int cap) {
-    char tmp[LS_CORR_MAX];
+    static char tmp[LS_CORR_MAX];
     int n = ls_fa_fold(s, (int)strlen(s), tmp, sizeof tmp);   /* yeh/kaf, ZWNJ, diacritics */
     int o = 0;
     for (int i = 0; i < n && o < cap - 1; i++) if (tmp[i] != ' ') out[o++] = tmp[i];
@@ -79,7 +79,7 @@ static void first_words(const char *in, int words, char *out, int cap) {
 static ls_correction C;
 
 static void run(int cls, int pair, const char *text, const char *expected, const ls_keymap *en, const ls_keymap *fa) {
-    char in[LS_CORR_MAX];
+    static char in[LS_CORR_MAX];
     snprintf(in, sizeof in, "%s ", text);
     ls_correct_opts o;
     memset(&o, 0, sizeof o);
@@ -95,7 +95,7 @@ static void run(int cls, int pair, const char *text, const char *expected, const
     if (is_valid_class(cls) && getenv("LS_SHOW")) printf("FP[%d] %s\n   got %s\n", cls, in, C.text);
     bool ok = false;
     if (!is_valid_class(cls) && expected) {
-        char a[LS_CORR_MAX], b[LS_CORR_MAX];
+        static char a[LS_CORR_MAX], b[LS_CORR_MAX];
         norm(C.text, a, sizeof a);
         norm(expected, b, sizeof b);
         ok = strcmp(a, b) == 0;
@@ -113,7 +113,7 @@ static void run_manual(int dir, const char *text, const char *expected, const ls
     if (!ls_correct(text, (int)strlen(text), &o, &C)) return;
     MAN[dir].proposed++;
     if (C.ambiguous) man_ambiguous[dir]++;
-    char a[LS_CORR_MAX], b[LS_CORR_MAX];
+    static char a[LS_CORR_MAX], b[LS_CORR_MAX];
     norm(C.text, a, sizeof a);
     norm(expected, b, sizeof b);
     if (strcmp(a, b) == 0) MAN[dir].correct++;
@@ -162,7 +162,7 @@ static int eval_file(const char *path, const char *split, bool persian) {
         if (strcmp(t1 + 1, split) != 0) continue;
         const char *text = t2 + 1;
         int e = (int)(id % 2), f = (int)((id / 2) % 2), pair = e * 2 + f;
-        char wrong[LS_CORR_MAX], s1[LS_CORR_MAX], s2[LS_CORR_MAX], mix[LS_CORR_MAX], mixw[LS_CORR_MAX];
+        static char wrong[LS_CORR_MAX], s1[LS_CORR_MAX], s2[LS_CORR_MAX], mix[LS_CORR_MAX], mixw[LS_CORR_MAX];
         if (persian) {
             run(C_VALID_FA, pair, text, NULL, EN[e], FA[f]);
             map_text(FA[f], EN[e], text, wrong, sizeof wrong);
