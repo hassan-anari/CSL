@@ -100,7 +100,7 @@ TEST(island_radii) {
     CHECK_NEAR(LS_OUTER_RADIUS_DIP, 23, 0.001);           /* lower container corners */
     CHECK_NEAR(LS_INNER_RADIUS_DIP, 16, 0.001);           /* segments: a full pill on 32 */
     CHECK_NEAR(LS_INNER_RADIUS_DIP * 2, LS_HEIGHT_DIP - 2 * LS_PADDING_DIP, 0.001);
-    CHECK(LS_COLLAPSED_RADIUS_DIP >= 18 && LS_COLLAPSED_RADIUS_DIP <= 22);
+    { volatile float r = LS_COLLAPSED_RADIUS_DIP; CHECK(r >= 18 && r <= 22); }
     CHECK_NEAR(LS_TOP_MARGIN_DIP, 0, 0.0001);
 }
 

@@ -569,7 +569,8 @@ TEST(real_app_lifecycle_and_measurements) {
             samples[i].y = r.top + h / 2;
         }
         int fa = ls_kb_index_of(&l, g_fa);
-        if (fa >= 0) {
+        int last = l.count > LS_MAX_LAYOUTS ? LS_MAX_LAYOUTS - 1 : l.count - 1;
+        if (fa >= 0 && last >= 0) {
             /* external change while collapsed: the island shows FA */
             ls_kb_request(c.hwnd, g_fa);
             wait_layout(c.pi.dwThreadId, g_fa, 1000, NULL);
@@ -587,7 +588,7 @@ TEST(real_app_lifecycle_and_measurements) {
             SHOT("app-expanded-en");
 
             /* synchronization latency, expanded: time until FA's pixels change */
-            SetCursorPos(samples[l.count - 1].x + (LONG)(seg * scale * 0.5f), samples[0].y);
+            SetCursorPos(samples[last].x + (LONG)(seg * scale * 0.5f), samples[0].y);
             pump(300);
             COLORREF base = screen_px(samples[fa].x, samples[fa].y);
             ls_kb_request(c.hwnd, g_fa);      /* external change: not through LangSwitch */
