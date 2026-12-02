@@ -2,22 +2,22 @@
 
 ## LangSwitch (working name)
 
-A tiny native Windows 11 utility: a floating, translucent capsule at the top-center of the
-screen that shows the keyboard layout of the application you are typing in, and switches it
-to any enabled layout with one click, without taking keyboard focus.
+A small native Windows 11 utility: a Dynamic Island-style indicator attached to the top-center
+of the screen that shows the keyboard layout of the application you are typing in, switches it
+with one click without taking keyboard focus, and corrects English/Persian text typed with the
+wrong layout.
 
-```
-          ╭─────────────────╮
-          │  [EN]     FA    │      the active layout sits on the Windows accent color
-          ╰─────────────────╯
-```
 
 Screen captures of the real `LangSwitch.exe` on the GitHub Actions Windows desktop (100% scale,
-English, Persian, US-Dvorak and German enabled, dark theme, default blue accent):
+Segoe UI, default blue accent, dark theme; four layouts enabled):
 
-| Idle, EN active | Idle, after Persian was chosen elsewhere | Hover | After clicking EN1 |
-|---|---|---|---|
-| ![idle](docs/images/app-idle.png) | ![idle FA](docs/images/app-idle-fa.png) | ![hover](docs/images/app-hover.png) | ![after click](docs/images/app-after-click.png) |
+| Collapsed, EN | Collapsed, FA | Expanded (hover) |
+|---|---|---|
+| ![collapsed EN](docs/images/app-collapsed-en.png) | ![collapsed FA](docs/images/app-collapsed-fa.png) | ![expanded](docs/images/app-expanded-fa.png) |
+
+| Smart suggestion, one aggregated phrase | Mixed-language preview | Result after Apply |
+|---|---|---|
+| ![suggestion](docs/images/app-suggestion-aggregated.png) | ![mixed](docs/images/app-suggestion-mixed.png) | ![result](docs/images/app-after-apply.png) |
 
 - Pure C99, [CUI](https://github.com/yappologistic/CUI) for drawing and interaction, Win32 for
   everything else. No C++, .NET, runtimes, network access, hooks or injected code.
@@ -34,13 +34,36 @@ package. The executable is **unsigned**: Windows SmartScreen may warn on first s
 
 ### Use
 
-- Click a segment to switch the focused application to that layout. The highlight moves only
-  after Windows reports the new layout.
-- Changes made elsewhere (Alt+Shift, Win+Space, the taskbar indicator, per-app restoring) show
-  within about 100 ms.
-- Hover a segment for the full layout name (useful when two layouts share a language).
-- Tray icon: click to show/hide; right-click for **Show / Hide**, **Start with Windows**, **Exit**.
-  Start with Windows is off until you turn it on.
+- The island hangs from the top edge of the screen and shows the active language. Hover it to
+  expand all layouts; it collapses about 200 ms after the pointer leaves.
+- **Left-click** a segment to switch the focused application to that layout. The highlight moves
+  only after Windows reports the new layout.
+- **Right-click** EN or FA to correct the selected text to English or Persian, then switch to that
+  layout. **Ctrl+Alt+Space** does the same for the other language of the selection.
+- **Ctrl+Alt+Backspace** undoes the last correction (within 2 minutes, if the corrected text is
+  still exactly as written).
+- **Smart Correction** (tray menu, off by default): *Suggestions* shows one suggestion in the
+  island when what you typed reads as wrong-layout text; nothing changes until you press Apply.
+  *Automatic* is locked (see Correction accuracy). *Pause Smart Correction for <app>* turns it off
+  for one application.
+- Tooltips appear only for layouts whose short labels are ambiguous (EN1, EN2).
+
+### Correction (English and Persian only)
+
+The engine (`src/correct.c`) maps characters by physical key using layout tables generated from
+Windows itself (US, United Kingdom, Persian, Persian Standard), checks both readings against an
+embedded lexicon (Lilak, SCOWL, FrequencyWords; see docs/linguistic-resources.md), protects URLs,
+e-mail addresses, paths, numbers, identifiers, acronyms, technical terms and common Finglish, and
+applies conservative Persian normalization (Persian yeh/kaf, ا/آ only when the lexicon
+establishes it, ZWNJ after می/نمی for verb forms) to its own output only. Consecutive wrong-layout
+words become one segment: one suggestion, one replacement, one undo step.
+
+Where it works: standard Win32 **Edit and RichEdit** controls (including classic Notepad), through
+the edit messages Windows marshals across processes: exact selection, one undoable replacement,
+verification of the new text and of the text around it. Editors that do not expose those
+(Chromium browsers, Telegram, VS Code, Word, terminals) are **not supported yet** and fail closed:
+"Not supported in this app", nothing touched. Password and read-only fields are refused before any
+text is read. See docs/compatibility-matrix.md.
 
 ### Build
 
@@ -78,6 +101,12 @@ runs the two springs (`cui_animate_spring`) for the hover fade and the sliding a
 
 ### How it works
 
+**Island.** Collapsed: 70 x 30 DIP, active language on an accent pill, lower corners radius 20.
+Expanded: 162 x 46 DIP for two layouts (padding 7, segments 32 high, radius 16, container
+radius 23), wider for more. Segoe UI Semibold 14. A CUI spring drives the 220 ms expansion and
+the accent pill; an explicit state machine (`ls_island_step`) handles the collapse delay,
+re-entry during collapse and the correction states.
+
 **Window (non-activating, transparent).** CUI's `cui_app` window layer creates normal, activating
 windows with an OpenGL or D3D swap chain, which cannot be a per-pixel layered window. LangSwitch
 therefore hosts CUI's core in a narrow Win32 window of its own (`src/window.c`): `WS_POPUP` with
@@ -90,8 +119,10 @@ foreground and its caret; focus is never "restored" afterwards because it never 
 **Rendering.** CUI's software renderer draws premultiplied BGRA into a DIB section and
 `UpdateLayeredWindow(ULW_ALPHA)` composites it. Pixels outside the capsule have alpha 0, so the
 corners are truly transparent, and a rounded window region (`SetWindowRgn`) of the capsule's shape
-sends clicks there to the window underneath. The idle/hover opacity (40% to 100%, about 150 ms)
-is the blend function's constant alpha, so fading never resizes or moves the window.
+sends clicks there to the window underneath. The window is sized for the largest state; the island
+animates inside it (width from the center, height from the top) and the window region is set to
+the island's exact shape every frame, so the region, the drawn pixels and the hit test always
+agree and no invisible rectangle takes the mouse.
 
 **Keyboard layouts (`src/keyboard.c`).**
 - Enumeration: `GetKeyboardLayoutList`, in Windows order. Every HKL stays its own segment.
@@ -134,40 +165,29 @@ named mutex (`Local\…`) keeps one instance; a second start asks the first to s
 
 ### Tests
 
-`ctest` runs three suites on the CI runner:
+`ctest` on the CI runner (Windows) runs:
 
 | Suite | What it checks |
 |---|---|
-| `logic` | Labels (1, 2, 4 layouts, duplicates, unknown), geometry, hit testing, DPI rounding at 100–200%, placement incl. negative coordinates, contrast, startup command quoting |
-| `ui` | The real capsule drawn by CUI's software renderer: transparent corners and premultiplied alpha at 5 DPI levels, accent fill, accent change, light/dark, text contrast, hover timing, idle with no redraw and no timer, reduced motion, switch animation, unknown layout, click mapping, 3–4 layouts, high contrast |
-| `native` | Real windows and processes: enumeration and labels, US vs. US-Dvorak, layout unload/reload, destroyed targets, switching another process's layout and typing a Persian letter afterwards without refocusing, per-app layouts, a target that rejects requests, overlay styles, hit testing of corners, click without focus loss, startup registry round trip, tray add/remove, and the real `LangSwitch.exe` (startup time, top-center position, single instance, external-change latency, click switching, idle CPU, memory, handles, graceful exit) |
+| `logic` | labels, expanded and collapsed geometry, hit testing, DPI rounding 100-200%, top-edge placement incl. negative coordinates, the island state machine (delay, re-entry, hidden, correction states), contrast, startup command |
+| `ui` | the real island drawn by CUI's software renderer at 5 DPI levels: transparent corners, nothing drawn outside the window region in any animation frame, centering, expansion timing, collapse delay, re-entry, idle with no timers, accent, light/dark, high contrast, reduced motion, clicks and right-clicks, suggestion and result surfaces, shaped Persian (joining, ZWNJ) |
+| `correct` | layout tables, mapping in both directions and all four layouts, Unicode, lexicon, normalization, protected patterns, every example of the specification, manual and smart decisions |
+| `native` | real processes and windows: everything from Phase 1, plus manual correction (single word, multi-line, mixed, reverse direction), refusals (empty, unchanged text, changed selection, changed text, focus change, password, read-only), smart suggestion and stale-span refusal, Instant Undo, and the real `LangSwitch.exe`: shortcut correction, undo, typed smart suggestion applied with one click, preview dismissed, classic Notepad, memory and CPU with smart correction on |
+| `keymap_dump` | regenerates the layout tables from Windows (data tool) |
+| `accuracy_dev`, `accuracy_test` | the independent accuracy evaluation (docs/accuracy-report.md) |
 
-Measured values are printed in the CI log (the `test-evidence` artifact holds the full log, UI
-previews and screen captures).
+### Correction accuracy
+
+On the held-out Tatoeba test split (14,794 valid and 14,769 wrong-layout examples, both
+directions, four layout pairs): Suggestion Only proposed a change on **1** valid example
+(0.0068%, 95% CI up to 0.038%) and correctly proposed the intended text for **94.5%** of
+wrong-layout examples; 5.0% of proposals were not exactly the intended text. The high-confidence
+subset reached 95.4% precision and 57.6% coverage, short of the 99.9% / 90% gate, so **Automatic
+correction remains locked**. Details and method: docs/accuracy-report.md.
 
 ### Measurements
 
-From CI run 46929173726 (GitHub `windows-2022` runner, 4 logical processors, 100% scale), on the
-real executable unless noted:
-
-| Metric | Target | Measured |
-|---|---|---|
-| Executable size | < 1 MB | 388,096 bytes (379 KB), static CRT |
-| Runtime dependencies | none | Windows system DLLs only (user32, gdi32, shell32, shcore API set, advapi32, comctl32, dwmapi, kernel32) |
-| Startup to visible overlay | < 500 ms | 31 ms |
-| Working set (idle) | < 15 MB | 13.55 MB (private 5.25 MB) |
-| Idle CPU over 10 s | < 0.1% | 0.0 ms CPU time (0.0000%) |
-| External change shown on screen | < 200 ms | 94–125 ms across runs (100 ms poll + one frame) |
-| Click to verified switch in target | < 200 ms | 15 ms (from mouse up); 15–16 ms for a direct request |
-| Hover fade | ~150 ms | reaches 95% at 133 ms, settled at 300 ms (CUI spring, `ui` test) |
-| Accent pill slide | short | settles in ~430 ms (spring tail; visually done much earlier) |
-| Handles | | 171 handles, 12 GDI, 9 USER objects |
-
-The runner has "Animation effects" turned off, so in the real-app run the hover and pill changes
-snap (reduced motion is respected); the animated timings come from the `ui` suite. Results on a
-desktop PC will differ; they were not measured there.
-Desktop-dependent tests report **NOT RUN** when the runner's desktop does not allow them; they are
-never counted as passed.
+See the pull request for the measured values of the final CI run (size, memory, CPU, latency).
 
 ### Known limitations
 
@@ -188,6 +208,14 @@ never counted as passed.
 - **Secure desktops** (UAC, lock screen) and exclusive fullscreen apps are not drawn over, by
   design.
 - The overlay follows the foreground window's monitor; it does not follow the mouse.
+- **Correction editors.** Only Win32 Edit/RichEdit controls; no UI Automation adapter yet
+  (Chromium, Telegram, VS Code, Word unsupported, fail closed). Win11 Notepad's RichEditD2DPT is
+  allow-listed but untested.
+- **Smart observation** relies on the control's out-of-context WinEvents (value and caret
+  changes); controls that do not send them get no suggestions.
+- **Automatic correction** is locked: it did not pass its accuracy gate.
+- **Executable size** grew past the Phase 1 target of 1 MB because the 1.85 MB lexicon is
+  embedded (resource, mapped on demand).
 
 ### Manual verification
 
@@ -197,8 +225,19 @@ restart need a real Windows 11 desktop and are **NOT RUN** until someone checks 
 
 ### Privacy
 
-Offline. LangSwitch reads only the foreground window, its focus thread and that thread's keyboard
-layout. It does not read keystrokes, text, the clipboard or the screen, and sends nothing anywhere.
+Offline: no network, telemetry, cloud or AI services. Since the correction features, LangSwitch can
+read text, within these limits:
+
+- **Manual correction** (only when you ask): the selected text of the focused control and the
+  lines it sits on, once.
+- **Smart correction** (only when you turn it on): after a typing pause, at most 256 characters
+  before the caret on the caret's line, in eligible controls only. Off means no observation hooks
+  are installed at all.
+- Never: password fields, read-only or unknown controls, keystroke recording (no keyboard hooks),
+  the clipboard, screen capture or OCR, other processes' memory.
+- Text is kept only in memory: the current transaction, and the last correction for undo (120 s,
+  cleared on session lock). Nothing is written to disk or logs. Preferences store only the mode and
+  paused application names (HKCU\Software\LangSwitch).
 
 ### License
 

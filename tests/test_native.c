@@ -849,7 +849,7 @@ TEST(manual_correction_refuses_unsafe_states) {
         ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
         CHECK(g_fx.state == LS_FIX_DECLINED && g_fx.ed.readonly);
         wchar_t rb[16];
-        GetWindowTextW(GetDlgItem(r.hwnd, 1), rb, 16);
+        SendMessageW(GetDlgItem(r.hwnd, 1), WM_GETTEXT, 16, (LPARAM)rb);   /* GetWindowText does not read other processes' controls */
         CHECK(wcscmp(rb, L"sghl") == 0);
     }
     stop_child(&r);
