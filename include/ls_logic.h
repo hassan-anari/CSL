@@ -18,17 +18,36 @@
 extern "C" {
 #endif
 
-/* ---- design constants (device independent pixels, 100% scaling) ---- */
+/* ---- design constants (device independent pixels, 100% scaling) ----
+ *
+ * The island hangs from the top edge of the work area. Collapsed it shows the
+ * active language only; expanded it shows every enabled layout. Its top
+ * corners are square (they touch the screen edge) and its lower corners are
+ * rounded. */
 
-#define LS_TOP_MARGIN_DIP     12.0f
-#define LS_HEIGHT_DIP         34.0f
-#define LS_OUTER_RADIUS_DIP   17.0f
-#define LS_INNER_RADIUS_DIP   13.0f
-#define LS_PADDING_DIP         4.0f
+#define LS_TOP_MARGIN_DIP      0.0f   /* attached to the top of the work area */
+
+/* expanded: all layouts (two layouts: 2 x 73 + 2 + 2 x 7 = 162 DIP) */
+#define LS_HEIGHT_DIP         46.0f
+#define LS_OUTER_RADIUS_DIP   23.0f   /* lower corners of the container */
+#define LS_INNER_RADIUS_DIP   16.0f   /* segments */
+#define LS_PADDING_DIP         7.0f
 #define LS_GAP_DIP             2.0f
-#define LS_FONT_SIZE_DIP      12.0f
-#define LS_SEGMENT_MIN_DIP    51.0f   /* 2 x 51 + 2 + 2 x 4 = 112 DIP for two languages */
-#define LS_SEGMENT_TEXT_PAD   10.0f   /* minimum space on each side of a label */
+#define LS_SEGMENT_MIN_DIP    73.0f
+#define LS_SEGMENT_TEXT_PAD   14.0f   /* minimum space on each side of a label */
+#define LS_FONT_SIZE_DIP      14.0f
+
+/* collapsed: the active language only */
+#define LS_COLLAPSED_WIDTH_DIP   70.0f
+#define LS_COLLAPSED_HEIGHT_DIP  30.0f
+#define LS_COLLAPSED_RADIUS_DIP  20.0f   /* lower corners */
+#define LS_COLLAPSED_INSET_DIP    4.0f   /* accent pill inset */
+#define LS_COLLAPSED_TEXT_PAD    12.0f   /* minimum space on each side of the label in the pill */
+
+/* timing (seconds) */
+#define LS_EXPAND_DURATION     0.22f     /* spring period for expand / collapse */
+#define LS_COLLAPSE_DELAY      0.20f     /* pointer gone this long before collapsing */
+
 #define LS_MAX_LAYOUTS        16
 #define LS_LABEL_MAX          12      /* bytes, UTF-8, including the terminator */
 
@@ -59,7 +78,7 @@ typedef struct ls_geometry {
     ls_rectf segments[LS_MAX_LAYOUTS];
 } ls_geometry;
 
-/* label_widths: measured width of each label at LS_FONT_SIZE_DIP. Every segment
+/* The expanded island. label_widths: measured width of each label at LS_FONT_SIZE_DIP. Every segment
  * gets the same width: the larger of LS_SEGMENT_MIN_DIP and the widest label
  * plus padding. A count of 0 still gives a small empty capsule. */
 void ls_compute_geometry(int count, const float *label_widths, ls_geometry *out);
@@ -76,6 +95,57 @@ typedef struct ls_recti { int left, top, right, bottom; } ls_recti;
 static inline float ls_scale_for_dpi(unsigned dpi) { return dpi ? (float)dpi / 96.0f : 1.0f; }
 /* Rounds a DIP length to whole pixels at a scale, the same way CUI sizes its frame. */
 int ls_dip_to_px(float dip, float scale);
+
+/* The collapsed island for an active label of the given width. */
+typedef struct ls_collapsed {
+    float width, height, radius;
+    ls_rectf pill;          /* accent pill, relative to the island */
+} ls_collapsed;
+void ls_compute_collapsed(float active_label_width, ls_collapsed *out);
+
+/* ---- island state machine ----
+ *
+ * One explicit state per frame. The machine decides how open the island
+ * should be (0 collapsed, 1 expanded) and when it next needs to wake; the UI
+ * animates towards that target with a CUI spring and reports its progress
+ * back, so reversing mid-animation is just a new target. */
+
+typedef enum ls_island_state {
+    LS_ISLAND_HIDDEN = 0,
+    LS_ISLAND_COLLAPSED,
+    LS_ISLAND_EXPANDING,
+    LS_ISLAND_EXPANDED,
+    LS_ISLAND_COLLAPSING,
+    LS_ISLAND_CORRECTION_SUGGESTION,
+    LS_ISLAND_CORRECTION_RESULT
+} ls_island_state;
+
+typedef struct ls_island {
+    ls_island_state state;
+    bool open;              /* last target was expanded */
+    double leave_time;      /* when the pointer left while open; < 0 when inside */
+    float progress;         /* expansion as last drawn (kept by the UI) */
+    int right_press;        /* segment a right button press started on, or -1 (kept by the UI) */
+} ls_island;
+
+typedef struct ls_island_input {
+    double now;             /* seconds */
+    bool visible;           /* shown by the user (tray) */
+    bool pointer_inside;    /* pointer over the visible island */
+    bool suggestion;        /* a correction suggestion is pending */
+    bool result;            /* a correction result is being shown */
+    float progress;         /* current expansion as drawn, 0..1 */
+} ls_island_input;
+
+typedef struct ls_island_output {
+    ls_island_state state;
+    float target;           /* 0 collapsed .. 1 expanded */
+    float wake_after;       /* seconds until a timed change, or < 0 for none */
+} ls_island_output;
+
+void ls_island_init(ls_island *s);
+ls_island_output ls_island_step(ls_island *s, const ls_island_input *in);
+const char *ls_island_state_name(ls_island_state st);
 
 /* Top-center of the work area, LS_TOP_MARGIN_DIP below its top edge. Works for
  * monitors at negative desktop coordinates. If the capsule is wider than the

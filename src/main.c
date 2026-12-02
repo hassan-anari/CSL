@@ -66,7 +66,9 @@ static struct {
     ls_recti work;
     UINT dpi;
     ls_geometry geo;
+    float canvas_w, canvas_h;
     bool tooltips_dirty;
+    ls_island island;
 
     bool want_visible;
     bool anim_timer;
@@ -105,6 +107,17 @@ static ls_view ls__view(void) {
 
 static void ls__request_switch(int index);
 
+/* Layouts whose short label does not identify them alone (EN-US, EN1, ...):
+ * the only ones that get a tooltip. */
+static void ls__ambiguous(bool *out) {
+    for (int i = 0; i < g.layouts.count; i++) {
+        out[i] = false;
+        const char *a = g.layouts.items[i].label;
+        for (const char *c = a; *c; c++)
+            if ((*c >= '0' && *c <= '9') || *c == '-' || *c == '#') out[i] = true;
+    }
+}
+
 /* Draws one frame with CUI and pushes it to the layered window. */
 static void ls__render(void) {
     if (!g.ov.hwnd || !g.want_visible) return;
@@ -113,33 +126,45 @@ static void ls__render(void) {
     ls_ui_apply_settings(g.ui, &g.palette);
     ls_geometry geo;
     ls_ui_measure(g.ui, &v, &geo);
-    if (geo.count != g.geo.count || geo.width != g.geo.width) g.tooltips_dirty = true;
+    float cw, ch;
+    ls_ui_canvas_size(g.ui, &v, &cw, &ch);
+    if (geo.count != g.geo.count || geo.width != g.geo.width || cw != g.canvas_w) g.tooltips_dirty = true;
     g.geo = geo;
+    g.canvas_w = cw;
+    g.canvas_h = ch;
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     float dt = g.last_frame.QuadPart ? (float)((double)(now.QuadPart - g.last_frame.QuadPart) / (double)g.qpf.QuadPart) : 0.0f;
+    if (dt > 0.1f) dt = 0.1f;               /* after an idle stretch: no jump */
     g.last_frame = now;
 
-    cui_set_viewport(g.ui, geo.width, geo.height, scale);
+    cui_set_viewport(g.ui, cw, ch, scale);
     cui_begin_frame(g.ui, dt);
-    ls_frame_result res = ls_ui_frame(g.ui, &v);
+    ls_frame_result res = ls_ui_frame(g.ui, &v, &g.island, g.want_visible);
     cui_end_frame(g.ui);
 
     const cui_draw_data *dd = cui_get_draw_data(g.ui);
     if (ls_overlay_resize_bitmap(&g.ov, dd->width_px, dd->height_px)) {
         cui_sw_render(g.sw, dd, g.ov.bits, g.ov.w, g.ov.h, g.ov.w * 4, CUI_SW_BGRA);
+        /* Region = the island as drawn, so input and pixels always agree. */
+        int rx = (int)(res.island.x * scale + 0.5f), rw = (int)((res.island.x + res.island.w) * scale + 0.5f) - rx;
+        int rh = (int)(res.island.h * scale + 0.5f);
+        ls_overlay_set_region(&g.ov, rx, 0, rw, rh, (int)(res.island_radius * scale + 0.5f));
         int x, y;
         ls_place(g.work, g.ov.w, scale, &x, &y);
-        ls_overlay_present(&g.ov, x, y, res.window_alpha);
+        ls_overlay_present(&g.ov, x, y, 255);
         if (!g.ov.visible) ls_overlay_show(&g.ov, true);
     }
     if (g.tooltips_dirty) {
-        ls_overlay_set_tooltips(&g.ov, &g.layouts, &g.geo, scale);
+        bool amb[LS_MAX_LAYOUTS];
+        ls__ambiguous(amb);
+        ls_overlay_set_tooltips(&g.ov, &g.layouts, &g.geo, (cw - geo.width) * 0.5f, amb, scale);
         g.tooltips_dirty = false;
     }
 
-    bool more = cui_needs_redraw(g.ui);
+    /* Frames only while a spring moves or the collapse delay runs. */
+    bool more = cui_needs_redraw(g.ui) || res.wake_after >= 0.0f;
     if (more && !g.anim_timer) { SetTimer(g.tray, LS_TIMER_ANIM, LS_ANIM_MS, NULL); g.anim_timer = true; }
     if (!more && g.anim_timer) { KillTimer(g.tray, LS_TIMER_ANIM); g.anim_timer = false; }
 
@@ -250,6 +275,7 @@ static void ls__set_visible(bool visible) {
         KillTimer(g.tray, LS_TIMER_POLL);
         KillTimer(g.tray, LS_TIMER_ANIM);
         g.anim_timer = false;
+        ls_island_init(&g.island);
         ls_overlay_show(&g.ov, false);
     }
 }
@@ -279,10 +305,13 @@ static LRESULT CALLBACK ls__overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         return 0;
     }
     case WM_LBUTTONDOWN:
-    case WM_LBUTTONUP: {
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP: {
         float s = ls__scale();
         cui_input_mouse_move(g.ui, (float)(short)LOWORD(lp) / s, (float)(short)HIWORD(lp) / s);
-        cui_input_mouse_button(g.ui, CUI_MOUSE_LEFT, msg == WM_LBUTTONDOWN);
+        bool left = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP;
+        cui_input_mouse_button(g.ui, left ? CUI_MOUSE_LEFT : CUI_MOUSE_RIGHT, msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN);
         ls__render();
         return 0;
     }
@@ -413,6 +442,7 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     g.inst = inst;
     g.pid = GetCurrentProcessId();
     g.active = -1;
+    ls_island_init(&g.island);
     QueryPerformanceFrequency(&g.qpf);
 
     INITCOMMONCONTROLSEX icc = { sizeof icc, ICC_WIN95_CLASSES };

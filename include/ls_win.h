@@ -100,6 +100,8 @@ typedef struct ls_overlay {
     bool visible;
     bool tracking_mouse;
     HWND tooltip;
+    bool rgn_valid;           /* window region cache */
+    int rgn_x, rgn_y, rgn_w, rgn_h, rgn_r;
 } ls_overlay;
 
 #define LS_OVERLAY_CLASS L"LangSwitch.Overlay"
@@ -122,8 +124,15 @@ HMONITOR ls_pick_monitor(HWND foreground);
 /* Work area and effective DPI of a monitor. */
 bool ls_monitor_info(HMONITOR mon, ls_recti *work, UINT *dpi);
 
-/* Native tooltips naming each segment's full layout. */
-void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls_geometry *geo, float scale);
+/* Makes the window region the island's shape (px, window coordinates): square
+ * top corners, rounded lower corners. Unchanged shapes are not re-applied. */
+bool ls_overlay_set_region(ls_overlay *o, int x, int y, int w, int h, int radius);
+
+/* Native tooltips with the full layout name, only for segments whose short
+ * label is ambiguous (several layouts of one language). offset_x: where the
+ * expanded geometry starts in the window (DIP). */
+void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls_geometry *geo, float offset_x,
+                             const bool *ambiguous, float scale);
 
 /* ======================================================================
  * tray.c: notification area icon, menu, startup registration

@@ -1,5 +1,5 @@
 /*
- * LangSwitch: the capsule, drawn and hit tested with CUI.
+ * LangSwitch: the Dynamic Island, drawn and hit tested with CUI.
  *
  * This file only talks to CUI, never to Windows, so the same code draws the
  * real overlay (through the software renderer into a layered window) and the
@@ -25,7 +25,7 @@ typedef struct ls_palette {
     ls_rgb text;              /* inactive labels */
     ls_rgb border;            /* capsule outline */
     uint8_t border_alpha;
-    bool high_contrast;       /* system high contrast: opaque, no idle fade */
+    bool high_contrast;       /* system high contrast: opaque system colors */
     bool reduced_motion;      /* animations snap */
 } ls_palette;
 
@@ -39,25 +39,36 @@ typedef struct ls_view {
 } ls_view;
 
 typedef struct ls_frame_result {
-    int clicked;        /* segment clicked this frame, or -1 */
-    int hovered;        /* segment under the pointer, or -1 */
-    float visibility;   /* 0 idle .. 1 hover; the host applies it as window opacity */
-    uint8_t window_alpha; /* 0..255 opacity for the layered window */
+    int clicked;          /* segment left-clicked this frame, or -1 */
+    int right_clicked;    /* segment right-clicked this frame, or -1 */
+    int hovered;          /* segment under the pointer, or -1 */
+    bool pointer_inside;  /* pointer over the visible island */
+    ls_island_state state;
+    float progress;       /* expansion as drawn, 0 collapsed .. 1 expanded */
+    ls_rectf island;      /* the visible island in the canvas (DIP); the host
+                           * makes this the window region, so drawing, hit
+                           * testing and input always agree */
+    float island_radius;  /* lower corner radius of `island` (DIP) */
+    float wake_after;     /* seconds until a timed change (collapse delay), < 0 none */
 } ls_frame_result;
 
-#define LS_IDLE_OPACITY       0.40f
-#define LS_HOVER_DURATION     0.17f    /* spring period: ~150 ms to settle visually */
-#define LS_SWITCH_DURATION    0.22f
+#define LS_SWITCH_DURATION    0.22f    /* accent pill slide */
 
-/* Size of the capsule for a view, in DIP (measures labels with CUI). */
+/* Expanded geometry for a view, in DIP (measures labels with CUI). */
 void ls_ui_measure(cui_ctx *ui, const ls_view *view, ls_geometry *out);
 
-/* Builds one frame. Call between cui_begin_frame and cui_end_frame, with a
- * viewport the size ls_ui_measure returned. */
-ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view);
+/* Size of the canvas (and the native window) for a view, in DIP: wide and
+ * tall enough for every state, so the window never moves or resizes while
+ * the island animates inside it. */
+void ls_ui_canvas_size(cui_ctx *ui, const ls_view *view, float *w, float *h);
 
-/* Prepares a CUI context for the capsule: transparent background, no
- * default page chrome, reduced motion as given. Call when settings change. */
+/* Builds one frame. Call between cui_begin_frame and cui_end_frame, with a
+ * viewport the size ls_ui_canvas_size returned. `island` keeps the state
+ * machine between frames. */
+ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island, bool visible);
+
+/* Prepares a CUI context for the island: transparent background and reduced
+ * motion as given. Call when settings change. */
 void ls_ui_apply_settings(cui_ctx *ui, const ls_palette *palette);
 
 #ifdef __cplusplus

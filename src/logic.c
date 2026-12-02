@@ -88,6 +88,78 @@ void ls_compute_geometry(int count, const float *label_widths, ls_geometry *out)
     }
 }
 
+void ls_compute_collapsed(float active_label_width, ls_collapsed *out) {
+    memset(out, 0, sizeof *out);
+    float need = ceilf(active_label_width > 0 ? active_label_width : 0.0f) +
+                 2.0f * (LS_COLLAPSED_INSET_DIP + LS_COLLAPSED_TEXT_PAD);
+    out->width = need > LS_COLLAPSED_WIDTH_DIP ? need : LS_COLLAPSED_WIDTH_DIP;
+    out->height = LS_COLLAPSED_HEIGHT_DIP;
+    out->radius = LS_COLLAPSED_RADIUS_DIP;
+    out->pill.x = LS_COLLAPSED_INSET_DIP;
+    out->pill.y = LS_COLLAPSED_INSET_DIP;
+    out->pill.w = out->width - 2.0f * LS_COLLAPSED_INSET_DIP;
+    out->pill.h = out->height - 2.0f * LS_COLLAPSED_INSET_DIP;
+}
+
+/* ---- island state machine ---- */
+
+void ls_island_init(ls_island *s) {
+    memset(s, 0, sizeof *s);
+    s->state = LS_ISLAND_COLLAPSED;
+    s->leave_time = -1.0;
+    s->right_press = -1;
+}
+
+const char *ls_island_state_name(ls_island_state st) {
+    switch (st) {
+    case LS_ISLAND_HIDDEN: return "HIDDEN";
+    case LS_ISLAND_COLLAPSED: return "COLLAPSED";
+    case LS_ISLAND_EXPANDING: return "EXPANDING";
+    case LS_ISLAND_EXPANDED: return "EXPANDED";
+    case LS_ISLAND_COLLAPSING: return "COLLAPSING";
+    case LS_ISLAND_CORRECTION_SUGGESTION: return "CORRECTION_SUGGESTION";
+    case LS_ISLAND_CORRECTION_RESULT: return "CORRECTION_RESULT";
+    }
+    return "?";
+}
+
+ls_island_output ls_island_step(ls_island *s, const ls_island_input *in) {
+    ls_island_output out = { LS_ISLAND_COLLAPSED, 0.0f, -1.0f };
+    const float done = 0.995f, closed = 0.005f;
+    if (!in->visible) {
+        s->open = false;
+        s->leave_time = -1.0;
+        s->state = out.state = LS_ISLAND_HIDDEN;
+        return out;
+    }
+    if (in->suggestion || in->result) {
+        /* The correction surfaces use the open island; leaving does not close them. */
+        s->open = true;
+        s->leave_time = -1.0;
+        out.target = 1.0f;
+        s->state = out.state = in->suggestion ? LS_ISLAND_CORRECTION_SUGGESTION : LS_ISLAND_CORRECTION_RESULT;
+        return out;
+    }
+    if (in->pointer_inside) {
+        s->open = true;
+        s->leave_time = -1.0;
+    } else if (s->open) {
+        if (s->leave_time < 0) s->leave_time = in->now;
+        double gone = in->now - s->leave_time;
+        if (gone < LS_COLLAPSE_DELAY) {
+            out.wake_after = (float)(LS_COLLAPSE_DELAY - gone);
+        } else {
+            s->open = false;
+            s->leave_time = -1.0;
+        }
+    }
+    out.target = s->open ? 1.0f : 0.0f;
+    if (s->open) out.state = in->progress >= done ? LS_ISLAND_EXPANDED : LS_ISLAND_EXPANDING;
+    else out.state = in->progress <= closed ? LS_ISLAND_COLLAPSED : LS_ISLAND_COLLAPSING;
+    s->state = out.state;
+    return out;
+}
+
 int ls_hit_segment(const ls_geometry *g, float x, float y) {
     if (!g || g->count <= 0) return -1;
     if (x < 0 || y < 0 || x >= g->width || y >= g->height) return -1;

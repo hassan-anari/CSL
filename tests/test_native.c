@@ -390,15 +390,18 @@ TEST(overlay_window_does_not_take_focus) {
     memset(&v, 0, sizeof v);
     v.count = 2; v.labels[0] = "EN"; v.labels[1] = "FA"; v.active = 0; v.font = font;
     v.palette = ls_appearance_palette(&ap);
-    ls_geometry geo;
-    ls_ui_measure(ui, &v, &geo);
-    cui_set_viewport(ui, geo.width, geo.height, 1.0f);
+    float cw, ch;
+    ls_ui_canvas_size(ui, &v, &cw, &ch);
+    ls_island isl;
+    ls_island_init(&isl);
+    cui_set_viewport(ui, cw, ch, 1.0f);
     cui_begin_frame(ui, 0);
-    ls_ui_frame(ui, &v);
+    ls_frame_result fr = ls_ui_frame(ui, &v, &isl, true);
     cui_end_frame(ui);
     const cui_draw_data *dd = cui_get_draw_data(ui);
     CHECK(ls_overlay_resize_bitmap(&o, dd->width_px, dd->height_px));
     cui_sw_render(sw, dd, o.bits, o.w, o.h, o.w * 4, CUI_SW_BGRA);
+    CHECK(ls_overlay_set_region(&o, (int)fr.island.x, 0, (int)fr.island.w, (int)fr.island.h, (int)fr.island_radius));
     CHECK(ls_overlay_present(&o, 300, 120, 255));
     ls_overlay_show(&o, true);
     pump(100);
@@ -413,8 +416,11 @@ TEST(overlay_window_does_not_take_focus) {
     CHECK(GetWindow(o.hwnd, GW_OWNER) == NULL);
     CHECK(GetForegroundWindow() == c.hwnd);        /* showing it took nothing */
 
-    /* Inside the capsule the overlay is hit; the transparent corner is not. */
-    POINT inside = { 300 + o.w / 2, 120 + o.h / 2 }, corner = { 300, 120 };
+    /* Inside the collapsed island the overlay is hit; the transparent rest of
+     * the window (left of the island, its rounded corner) is not. */
+    POINT inside = { 300 + o.w / 2, 120 + 12 }, corner = { 300, 120 };
+    POINT island_corner = { 300 + (LONG)fr.island.x + 1, 120 + (LONG)fr.island.h - 2 };
+    CHECK(WindowFromPoint(island_corner) != o.hwnd);
     CHECK(WindowFromPoint(inside) == o.hwnd);
     CHECK(WindowFromPoint(corner) != o.hwnd);
 
@@ -524,7 +530,7 @@ TEST(real_app_lifecycle_and_measurements) {
     int mid = (mi.rcWork.left + mi.rcWork.right) / 2;
     printf("    overlay at (%ld,%ld) %ldx%ld, work area center x %d\n", r.left, r.top, r.right - r.left, r.bottom - r.top, mid);
     CHECK(abs((int)((r.left + r.right) / 2) - mid) <= 1);   /* top-center */
-    CHECK(r.top > mi.rcWork.top && r.top < mi.rcWork.top + 40);
+    CHECK(r.top == mi.rcWork.top);                          /* attached to the top edge */
 
     /* second instance exits at once and leaves one overlay */
     PROCESS_INFORMATION pi2;
@@ -539,27 +545,50 @@ TEST(real_app_lifecycle_and_measurements) {
     }
     CHECK(find_overlay_of(pi.dwProcessId) == ov);
 
+    int w = r.right - r.left, h = r.bottom - r.top;
+    /* Evidence captures start at the top edge the island hangs from. */
+#define SHOT(name) save_screen(name, r.left - 24, r.top, w + 48, h + 16)
+    SetCursorPos(mi.rcWork.left + 5, mi.rcWork.bottom - 5);
     pump(1500);
-    save_screen("app-idle", r.left - 20, r.top - 12, r.right - r.left + 40, r.bottom - r.top + 24);
+    SHOT("app-collapsed-en");
+    /* collapsed: only the island's middle is part of the window region */
+    POINT left_edge = { r.left + 2, r.top + 4 };
+    CHECK(WindowFromPoint(left_edge) != ov);
+    POINT top_mid = { (r.left + r.right) / 2, r.top + 6 };
+    CHECK(WindowFromPoint(top_mid) == ov);
 
-    /* synchronization latency: the user changes the layout outside LangSwitch;
-     * time until the overlay's pixels over the new segment change. */
     if (GetForegroundWindow() == c.hwnd) {
-        int w = r.right - r.left, h = r.bottom - r.top;
-        /* sample beside the label in the second segment (index of FA unknown: sample all segments' left edges) */
-        POINT samples[LS_MAX_LAYOUTS];
-        memset(samples, 0, sizeof samples);
-        int n = 0;
         ls_layout_list l;
         ls_kb_enumerate(&l);
         float scale = (float)h / LS_HEIGHT_DIP;
         float seg = ((float)w / scale - 2 * LS_PADDING_DIP - (float)(l.count - 1) * LS_GAP_DIP) / (float)l.count;
-        for (int i = 0; i < l.count && n < LS_MAX_LAYOUTS; i++, n++) {
-            samples[n].x = r.left + (LONG)((LS_PADDING_DIP + (float)i * (seg + LS_GAP_DIP) + 5) * scale);
-            samples[n].y = r.top + h / 2;
+        POINT samples[LS_MAX_LAYOUTS];
+        memset(samples, 0, sizeof samples);
+        for (int i = 0; i < l.count && i < LS_MAX_LAYOUTS; i++) {
+            samples[i].x = r.left + (LONG)((LS_PADDING_DIP + (float)i * (seg + LS_GAP_DIP) + 5) * scale);
+            samples[i].y = r.top + h / 2;
         }
         int fa = ls_kb_index_of(&l, g_fa);
         if (fa >= 0) {
+            /* external change while collapsed: the island shows FA */
+            ls_kb_request(c.hwnd, g_fa);
+            wait_layout(c.pi.dwThreadId, g_fa, 1000, NULL);
+            pump(600);
+            SHOT("app-collapsed-fa");
+            ls_kb_request(c.hwnd, g_en);
+            wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+            pump(400);
+
+            /* hover expands; the window region grows with it */
+            SetCursorPos(top_mid.x, top_mid.y);
+            pump(700);
+            CHECK(WindowFromPoint(samples[0]) == ov);
+            CHECK(GetForegroundWindow() == c.hwnd);
+            SHOT("app-expanded-en");
+
+            /* synchronization latency, expanded: time until FA's pixels change */
+            SetCursorPos(samples[l.count - 1].x + (LONG)(seg * scale * 0.5f), samples[0].y);
+            pump(300);
             COLORREF base = screen_px(samples[fa].x, samples[fa].y);
             ls_kb_request(c.hwnd, g_fa);      /* external change: not through LangSwitch */
             double s0 = now_ms(), seen = -1;
@@ -567,16 +596,11 @@ TEST(real_app_lifecycle_and_measurements) {
                 if (color_dist(screen_px(samples[fa].x, samples[fa].y), base) > 24) { seen = now_ms() - s0; break; }
                 Sleep(2);
             }
-            if (seen >= 0) printf("    external change visible on the overlay after %.0f ms\n", seen);
+            if (seen >= 0) printf("    external change visible on the island after %.0f ms\n", seen);
             else printf("    external change: no pixel change seen within 1500 ms\n");
             CHECK(seen >= 0 && seen < 250);
             pump(600);
-            save_screen("app-idle-fa", r.left - 20, r.top - 12, w + 40, h + 24);
-
-            /* hover */
-            SetCursorPos(samples[0].x + 4, samples[0].y);
-            pump(500);
-            save_screen("app-hover", r.left - 20, r.top - 12, w + 40, h + 24);
+            SHOT("app-expanded-fa");
 
             /* clicking the first segment switches the app, which keeps focus */
             HKL first = l.items[0].hkl;
@@ -587,12 +611,22 @@ TEST(real_app_lifecycle_and_measurements) {
             printf("    click on segment 0 switched the target in %.0f ms (from mouse up, incl. input delivery)\n", ms);
             CHECK(GetForegroundWindow() == c.hwnd);
             pump(400);
-            save_screen("app-after-click", r.left - 20, r.top - 12, w + 40, h + 24);
-            SetCursorPos(0, mi.rcWork.bottom - 5);
+            SHOT("app-after-click");
+
+            /* leaving collapses it again; the region shrinks back */
+            SetCursorPos(mi.rcWork.left + 5, mi.rcWork.bottom - 5);
+            double l0 = now_ms(), closed = -1;
+            while (now_ms() - l0 < 2000) {
+                if (WindowFromPoint(samples[0]) != ov) { closed = now_ms() - l0; break; }
+                Sleep(5);
+            }
+            printf("    region collapsed %.0f ms after the pointer left\n", closed);
+            CHECK(closed >= 150 && closed < 1000);
         }
     } else {
         NOT_RUN("sync latency / click switching on the real app", "no interactive foreground");
     }
+#undef SHOT
 
     /* idle cost over 10 seconds, after the pointer left */
     pump(1000);

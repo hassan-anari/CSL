@@ -5,8 +5,8 @@
  * WS_EX_TOPMOST. CUI's software renderer draws premultiplied BGRA into a DIB
  * section and UpdateLayeredWindow composites it with per-pixel alpha, so the
  * rounded corners are truly transparent and the desktop shows through the
- * capsule. A rounded window region matching the capsule keeps the corners
- * from taking the mouse.
+ * island. The window region follows the island's shape every frame
+ * (ls_overlay_set_region), so the transparent parts never take the mouse.
  * The overall idle/hover opacity is the BLENDFUNCTION's SourceConstantAlpha,
  * so a fade never moves or resizes the window.
  *
@@ -80,12 +80,6 @@ bool ls_overlay_resize_bitmap(ls_overlay *o, int w, int h) {
     o->bits = bits;
     o->w = w;
     o->h = h;
-    /* The capsule's own shape as the window region: the transparent corners
-     * then never take the mouse, for every way Windows hit tests (zero-alpha
-     * pixels alone are not enough for WindowFromPoint). The system owns the
-     * region after SetWindowRgn. */
-    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
-    if (rgn && !SetWindowRgn(o->hwnd, rgn, FALSE)) DeleteObject(rgn);
     return true;
 }
 
@@ -143,7 +137,21 @@ bool ls_monitor_info(HMONITOR mon, ls_recti *work, UINT *dpi) {
     return true;
 }
 
-void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls_geometry *geo, float scale) {
+bool ls_overlay_set_region(ls_overlay *o, int x, int y, int w, int h, int radius) {
+    if (!o->hwnd) return false;
+    if (o->rgn_valid && o->rgn_x == x && o->rgn_y == y && o->rgn_w == w && o->rgn_h == h && o->rgn_r == radius) return true;
+    /* Square top corners: the rounded rectangle starts above the window, so
+     * only its lower corners fall inside. */
+    HRGN rgn = CreateRoundRectRgn(x, y - 2 * radius - 2, x + w + 1, y + h + 1, 2 * radius, 2 * radius);
+    if (!rgn) return false;
+    if (!SetWindowRgn(o->hwnd, rgn, FALSE)) { DeleteObject(rgn); return false; }   /* the system owns it on success */
+    o->rgn_valid = true;
+    o->rgn_x = x; o->rgn_y = y; o->rgn_w = w; o->rgn_h = h; o->rgn_r = radius;
+    return true;
+}
+
+void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls_geometry *geo, float offset_x,
+                             const bool *ambiguous, float scale) {
     if (!o->tooltip) return;
     /* remove the old tools */
     for (UINT id = 1; id <= LS_MAX_LAYOUTS; id++) {
@@ -155,6 +163,7 @@ void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls
         SendMessageW(o->tooltip, TTM_DELTOOLW, 0, (LPARAM)&ti);
     }
     for (int i = 0; i < geo->count && i < list->count; i++) {
+        if (!ambiguous || !ambiguous[i]) continue;   /* EN, FA: the label says it all */
         TOOLINFOW ti;
         memset(&ti, 0, sizeof ti);
         ti.cbSize = sizeof ti;
@@ -162,9 +171,9 @@ void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls
         ti.hwnd = o->hwnd;
         ti.uId = (UINT_PTR)(i + 1);
         ls_rectf s = geo->segments[i];
-        ti.rect.left = (LONG)(s.x * scale);
+        ti.rect.left = (LONG)((offset_x + s.x) * scale);
         ti.rect.top = 0;
-        ti.rect.right = (LONG)((s.x + s.w) * scale + 0.5f);
+        ti.rect.right = (LONG)((offset_x + s.x + s.w) * scale + 0.5f);
         ti.rect.bottom = (LONG)(geo->height * scale + 0.5f);
         ti.lpszText = (LPWSTR)list->items[i].name;
         SendMessageW(o->tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
