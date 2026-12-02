@@ -168,12 +168,13 @@ static void click_at(int x, int y) {
     SendInput(2, &in[1], sizeof in[0]);
 }
 
-static void type_key(WORD vk) {
+static UINT type_key(WORD vk) {
     INPUT in[2];
     memset(in, 0, sizeof in);
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
-    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, in, sizeof in[0]);
+    WORD scan = (WORD)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk; in[0].ki.wScan = scan;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.wScan = scan; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    return SendInput(2, in, sizeof in[0]);
 }
 
 /* Saves a screen region as a 24-bit BMP (test evidence only; the app never captures the screen). */
@@ -304,11 +305,15 @@ TEST(switch_foreground_app_and_keep_typing) {
     CHECK(GetForegroundWindow() == c.hwnd);
     /* The user keeps typing without clicking: 'A' becomes a Persian letter. */
     pump(100);
-    type_key('A');
+    GUITHREADINFO gi = { sizeof gi };
+    GetGUIThreadInfo(c.pi.dwThreadId, &gi);
+    UINT sent = type_key('A');
+    DWORD err = GetLastError();
     pump(300);
     wchar_t text[16] = L"";
-    GetWindowTextW(GetDlgItem(c.hwnd, 1), text, 16);
-    printf("    typed text: U+%04X\n", (unsigned)text[0]);
+    SendMessageTimeoutW(GetDlgItem(c.hwnd, 1), WM_GETTEXT, 16, (LPARAM)text, SMTO_ABORTIFHUNG, 1000, NULL);
+    printf("    typed text: U+%04X (SendInput %u, error %lu, focus %p, edit %p, fg %p)\n", (unsigned)text[0], sent, err,
+           (void *)gi.hwndFocus, (void *)GetDlgItem(c.hwnd, 1), (void *)GetForegroundWindow());
     CHECK(text[0] == 0x0634);                       /* ARABIC LETTER SHEEN: 'A' on the Persian layout */
     ls_kb_query();
     stop_child(&c);
