@@ -1,0 +1,165 @@
+/*
+ * LangSwitch: the overlay window.
+ *
+ * A WS_POPUP window with WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+ * WS_EX_TOPMOST. CUI's software renderer draws premultiplied BGRA into a DIB
+ * section and UpdateLayeredWindow composites it with per-pixel alpha, so the
+ * rounded corners are truly transparent (and click-through: Windows does not
+ * hit test pixels with zero alpha) and the desktop shows through the capsule.
+ * The overall idle/hover opacity is the BLENDFUNCTION's SourceConstantAlpha,
+ * so a fade never moves or resizes the window.
+ *
+ *  - Never activated: WS_EX_NOACTIVATE plus MA_NOACTIVATE for WM_MOUSEACTIVATE
+ *    (in main.c), shown with SW_SHOWNOACTIVATE and positioned with
+ *    SWP_NOACTIVATE. Clicking it leaves the foreground window and its keyboard
+ *    focus untouched.
+ *  - No taskbar button and no Alt+Tab entry: WS_EX_TOOLWINDOW, no owner.
+ *  - Per-monitor DPI: sizes come from the monitor's effective DPI.
+ */
+#include "ls_win.h"
+
+#include <commctrl.h>
+#include <shellscalingapi.h>
+#include <string.h>
+
+bool ls_overlay_create(ls_overlay *o, HINSTANCE inst, WNDPROC proc, void *user) {
+    memset(o, 0, sizeof *o);
+    WNDCLASSEXW wc;
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.lpszClassName = LS_OVERLAY_CLASS;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+    o->hwnd = CreateWindowExW(LS_OVERLAY_EXSTYLE, LS_OVERLAY_CLASS, L"LangSwitch", WS_POPUP,
+                              0, 0, 1, 1, NULL, NULL, inst, user);
+    if (!o->hwnd) return false;
+    HDC screen = GetDC(NULL);
+    o->mem_dc = CreateCompatibleDC(screen);
+    ReleaseDC(NULL, screen);
+    if (!o->mem_dc) return false;
+
+    o->tooltip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, TOOLTIPS_CLASSW, NULL,
+                                 WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, CW_USEDEFAULT, o->hwnd, NULL, inst, NULL);
+    return true;
+}
+
+void ls_overlay_destroy(ls_overlay *o) {
+    if (o->tooltip) { DestroyWindow(o->tooltip); o->tooltip = NULL; }
+    if (o->mem_dc) {
+        if (o->old_bitmap) SelectObject(o->mem_dc, o->old_bitmap);
+        DeleteDC(o->mem_dc);
+        o->mem_dc = NULL;
+    }
+    if (o->dib) { DeleteObject(o->dib); o->dib = NULL; }
+    if (o->hwnd) { DestroyWindow(o->hwnd); o->hwnd = NULL; }
+    o->bits = NULL;
+}
+
+bool ls_overlay_resize_bitmap(ls_overlay *o, int w, int h) {
+    if (w <= 0 || h <= 0) return false;
+    if (o->dib && w == o->w && h == o->h) return true;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;            /* top-down, like CUI's buffer */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP dib = CreateDIBSection(o->mem_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!dib || !bits) return false;
+    HGDIOBJ prev = SelectObject(o->mem_dc, dib);
+    if (!o->old_bitmap) o->old_bitmap = prev;
+    if (o->dib) DeleteObject(o->dib);
+    o->dib = dib;
+    o->bits = bits;
+    o->w = w;
+    o->h = h;
+    return true;
+}
+
+bool ls_overlay_present(ls_overlay *o, int x, int y, BYTE alpha) {
+    if (!o->hwnd || !o->dib) return false;
+    GdiFlush();
+    POINT dst = { x, y }, src = { 0, 0 };
+    SIZE size = { o->w, o->h };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA };
+    HDC screen = GetDC(NULL);
+    BOOL ok = UpdateLayeredWindow(o->hwnd, screen, &dst, &size, o->mem_dc, &src, 0, &bf, ULW_ALPHA);
+    ReleaseDC(NULL, screen);
+    if (ok) { o->x = x; o->y = y; }
+    return ok != 0;
+}
+
+void ls_overlay_show(ls_overlay *o, bool show) {
+    if (!o->hwnd) return;
+    if (show) {
+        ShowWindow(o->hwnd, SW_SHOWNOACTIVATE);
+        ls_overlay_raise(o);
+    } else {
+        ShowWindow(o->hwnd, SW_HIDE);
+    }
+    o->visible = show;
+}
+
+void ls_overlay_raise(ls_overlay *o) {
+    if (o->hwnd && o->visible)
+        SetWindowPos(o->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+HMONITOR ls_pick_monitor(HWND foreground) {
+    if (foreground && IsWindow(foreground)) {
+        wchar_t cls[32];
+        /* The desktop and the taskbar belong to no particular monitor: keep the primary. */
+        bool shell = GetClassNameW(foreground, cls, 32) &&
+                     (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW"));
+        if (!shell) return MonitorFromWindow(foreground, MONITOR_DEFAULTTOPRIMARY);
+    }
+    POINT origin = { 0, 0 };
+    return MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+}
+
+bool ls_monitor_info(HMONITOR mon, ls_recti *work, UINT *dpi) {
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return false;
+    work->left = mi.rcWork.left; work->top = mi.rcWork.top;
+    work->right = mi.rcWork.right; work->bottom = mi.rcWork.bottom;
+    UINT dx = 96, dy = 96;
+    if (FAILED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy))) dx = 96;
+    *dpi = dx ? dx : 96;
+    return true;
+}
+
+void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls_geometry *geo, float scale) {
+    if (!o->tooltip) return;
+    /* remove the old tools */
+    for (UINT id = 1; id <= LS_MAX_LAYOUTS; id++) {
+        TOOLINFOW ti;
+        memset(&ti, 0, sizeof ti);
+        ti.cbSize = sizeof ti;
+        ti.hwnd = o->hwnd;
+        ti.uId = id;
+        SendMessageW(o->tooltip, TTM_DELTOOLW, 0, (LPARAM)&ti);
+    }
+    for (int i = 0; i < geo->count && i < list->count; i++) {
+        TOOLINFOW ti;
+        memset(&ti, 0, sizeof ti);
+        ti.cbSize = sizeof ti;
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = o->hwnd;
+        ti.uId = (UINT_PTR)(i + 1);
+        ls_rectf s = geo->segments[i];
+        ti.rect.left = (LONG)(s.x * scale);
+        ti.rect.top = 0;
+        ti.rect.right = (LONG)((s.x + s.w) * scale + 0.5f);
+        ti.rect.bottom = (LONG)(geo->height * scale + 0.5f);
+        ti.lpszText = (LPWSTR)list->items[i].name;
+        SendMessageW(o->tooltip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+}
