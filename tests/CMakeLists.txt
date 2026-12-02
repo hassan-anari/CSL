@@ -28,3 +28,14 @@ if(WIN32)
     add_test(NAME native COMMAND test_native $<TARGET_FILE:LangSwitch> ${CMAKE_BINARY_DIR}/native-evidence)
     set_tests_properties(native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
+
+if(WIN32)
+    # Build-time data tool (see tools/keymap_dump.c); run as a test so its
+    # output (the verified layout tables) is in the CI log.
+    add_executable(keymap_dump ${PROJECT_SOURCE_DIR}/tools/keymap_dump.c)
+    ls_warnings(keymap_dump)
+    if(NOT MSVC)
+        target_link_options(keymap_dump PRIVATE -municode)
+    endif()
+    add_test(NAME keymap_dump COMMAND keymap_dump 00000409 00000809 00000429 00050429)
+endif()
