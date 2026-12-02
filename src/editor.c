@@ -99,7 +99,7 @@ static int ls__read_lines(HWND w, int l0, int l1, wchar_t *buf, int cap, int *ba
         if (!ls__send(w, EM_LINELENGTH, (WPARAM)idx, 0, &len)) return -1;
         if (o + (int)len + 3 >= cap || len > 0xFFFF) return -1;
         if (len > 0) {
-            wchar_t tmp[LS_EDIT_MAX + 2];
+            static wchar_t tmp[LS_EDIT_MAX + 2];   /* one UI thread: kept off the stack */
             if (len + 1 > LS_EDIT_MAX) return -1;
             tmp[0] = (wchar_t)(len + 1);              /* EM_GETLINE: buffer size in the first WORD */
             DWORD_PTR got;
@@ -171,18 +171,18 @@ ls_replace_status ls_editor_replace(const ls_editor *e, const ls_selection *expe
     if (with_len == expect->len && !memcmp(with, expect->text, (size_t)with_len * sizeof(wchar_t))) return LS_REPLACE_FAILED;
     /* 1. the same window, control and selection, and the same text in it */
     if (!ls_editor_same_target(e)) return LS_REPLACE_TARGET_CHANGED;
-    ls_selection now;
+    static ls_selection now;
     if (!ls_editor_get_selection(e, &now) || now.start != expect->start || now.end != expect->end ||
         now.len != expect->len || memcmp(now.text, expect->text, (size_t)now.len * sizeof(wchar_t)) != 0)
         return LS_REPLACE_TARGET_CHANGED;
     /* the text around the selection, to check it is untouched afterwards */
     int pre = expect->start - now.base, post_len = now.context_len - (expect->end - now.base);
-    wchar_t before[LS_EDIT_MAX], after[LS_EDIT_MAX];
+    static wchar_t before[LS_EDIT_MAX], after[LS_EDIT_MAX];
     memcpy(before, now.context, (size_t)pre * sizeof(wchar_t));
     memcpy(after, now.context + (expect->end - now.base), (size_t)post_len * sizeof(wchar_t));
 
     /* 2. one undoable replacement */
-    wchar_t buf[LS_SEL_MAX + 1];
+    static wchar_t buf[LS_SEL_MAX + 1];
     memcpy(buf, with, (size_t)with_len * sizeof(wchar_t));
     buf[with_len] = 0;
     DWORD_PTR r;
@@ -192,7 +192,7 @@ ls_replace_status ls_editor_replace(const ls_editor *e, const ls_selection *expe
     int s, t;
     if (!ls__get_sel(e->focus, &s, &t)) return LS_REPLACE_UNVERIFIED;
     if (s != expect->start + with_len || t != s) return LS_REPLACE_UNVERIFIED;
-    wchar_t got[LS_SEL_MAX + 1], ctx[LS_EDIT_MAX];
+    static wchar_t got[LS_SEL_MAX + 1], ctx[LS_EDIT_MAX];
     int base, n;
     if (!ls__read_range(e->focus, expect->start, with_len, got, &base, ctx, &n)) return LS_REPLACE_UNVERIFIED;
     if (memcmp(got, with, (size_t)with_len * sizeof(wchar_t)) != 0) return LS_REPLACE_UNVERIFIED;
@@ -205,7 +205,7 @@ ls_replace_status ls_editor_replace(const ls_editor *e, const ls_selection *expe
 
 bool ls_editor_read_at(const ls_editor *e, int pos, int len, wchar_t *out) {
     if (e->kind != LS_EDITOR_WIN32_EDIT || len < 0 || len > LS_SEL_MAX) return false;
-    wchar_t ctx[LS_EDIT_MAX];
+    static wchar_t ctx[LS_EDIT_MAX];
     int base, n;
     return ls__read_range(e->focus, pos, len, out, &base, ctx, &n);
 }
@@ -225,7 +225,7 @@ bool ls_editor_caret_context(const ls_editor *e, ls_caret_context *c) {
     if (!ls__get_sel(e->focus, &s, &t) || s != t) return false;     /* a selection: not typing */
     DWORD_PTR line;
     if (!ls__send(e->focus, EM_LINEFROMCHAR, (WPARAM)s, 0, &line)) return false;
-    wchar_t ctx[LS_EDIT_MAX];
+    static wchar_t ctx[LS_EDIT_MAX];
     int base = 0;
     int n = ls__read_lines(e->focus, (int)line, (int)line, ctx, LS_EDIT_MAX, &base);
     if (n < 0 || s < base || s - base > n) return false;

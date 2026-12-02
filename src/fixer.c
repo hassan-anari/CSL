@@ -194,10 +194,11 @@ static void ls__remember(const ls_fix *f) {
 ls_replace_status ls_fix_apply(ls_fix *f) {
     if (f->state != LS_FIX_READY && f->state != LS_FIX_PREVIEW) return LS_REPLACE_FAILED;
     f->state = LS_FIX_APPLIED;                          /* never twice, whatever happens next */
-    ls_selection expect = f->sel;
+    static ls_selection expect;                         /* one UI thread: kept off the stack */
+    expect = f->sel;
     if (f->smart) {
         /* the span must still hold exactly the text the suggestion was built from */
-        wchar_t now[LS_SEL_MAX + 1];
+        static wchar_t now[LS_SEL_MAX + 1];
         if (!ls_editor_same_target(&f->ed) || !ls_editor_read_at(&f->ed, f->span_start, f->olen, now) ||
             memcmp(now, f->original, (size_t)f->olen * sizeof(wchar_t)) != 0) { f->text = LS_REPLACE_TARGET_CHANGED; return f->text; }
         int caret_from_end = f->caret - (f->span_start + f->olen);
@@ -222,13 +223,13 @@ bool ls_fix_undo(HKL *restore_layout, const char **reason) {
     if (!U.valid) { *reason = "Nothing to undo"; return false; }
     if (GetTickCount64() - U.at > LS_UNDO_SECONDS * 1000ull) { ls_fix_forget_undo(); *reason = "Undo expired"; return false; }
     if (!ls_editor_same_target(&U.ed)) { *reason = "Different window"; return false; }
-    wchar_t now[LS_SEL_MAX + 1];
+    static wchar_t now[LS_SEL_MAX + 1];
     if (!ls_editor_read_at(&U.ed, U.start, U.clen, now) || memcmp(now, U.corrected, (size_t)U.clen * sizeof(wchar_t)) != 0) {
         ls_fix_forget_undo();
         *reason = "Text changed since";
         return false;
     }
-    ls_selection expect;
+    static ls_selection expect;
     if (!ls_editor_select(&U.ed, U.start, U.start + U.clen) || !ls_editor_get_selection(&U.ed, &expect)) { *reason = "Cannot select"; return false; }
     ls_replace_status st = ls_editor_replace(&U.ed, &expect, U.original, U.olen);
     *restore_layout = st == LS_REPLACE_OK ? U.previous : NULL;
