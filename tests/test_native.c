@@ -1,0 +1,656 @@
+/*
+ * Native integration tests: real windows, real keyboard layouts, separate
+ * processes, the real LangSwitch.exe. No mocked Windows APIs.
+ *
+ *   test_native [path\to\LangSwitch.exe] [output dir]
+ *   test_native --target <title> [--reject]     (child: a window with an edit box)
+ *
+ * Tests that need an interactive desktop (foreground changes, SendInput) are
+ * reported as NOT RUN when the desktop does not allow them, never as passed.
+ * Measurements (latency, memory, CPU, startup) are printed as measured.
+ */
+#include "ls_win.h"
+#include "ls_test.h"
+
+#include <cui/cui_render.h>
+#include <commctrl.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <stdlib.h>
+
+#define TARGET_CLASS L"LangSwitch.TestTarget"
+
+/* ======================================================================
+ * Child process: a plain window with a focused edit control.
+ * ====================================================================== */
+
+static bool g_reject;
+static HWND g_edit;
+
+static LRESULT CALLBACK target_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_INPUTLANGCHANGEREQUEST:
+        if (g_reject) return 0;                  /* refuses every request */
+        break;
+    case WM_SETFOCUS:
+        SetFocus(g_edit);
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK edit_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR ref) {
+    (void)id; (void)ref;
+    if (msg == WM_INPUTLANGCHANGEREQUEST && g_reject) return 0;
+    return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+static int run_target(const wchar_t *title, bool reject) {
+    g_reject = reject;
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc = { sizeof wc };
+    wc.lpfnWndProc = target_proc;
+    wc.hInstance = inst;
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.lpszClassName = TARGET_CLASS;
+    RegisterClassExW(&wc);
+    HWND w = CreateWindowExW(0, TARGET_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 500, 300, NULL, NULL, inst, NULL);
+    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE, 10, 10, 460, 220, w, (HMENU)1, inst, NULL);
+    SetWindowSubclass(g_edit, edit_subclass, 1, 0);
+    ShowWindow(w, SW_SHOW);
+    SetForegroundWindow(w);
+    SetFocus(g_edit);
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+    return 0;
+}
+
+/* ======================================================================
+ * Parent helpers
+ * ====================================================================== */
+
+static const char *g_out;
+static int g_not_run = 0;
+
+#define NOT_RUN(name, why) do { (void)(name); g_not_run++; SKIP_TEST(why); } while (0)
+
+static double now_ms(void) {
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+static void pump(DWORD ms) {
+    double end = now_ms() + ms;
+    do {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        Sleep(5);
+    } while (now_ms() < end);
+}
+
+typedef struct child { PROCESS_INFORMATION pi; HWND hwnd; } child;
+
+static bool start_child(child *c, const wchar_t *title, bool reject) {
+    memset(c, 0, sizeof *c);
+    wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH * 2, L"\"%s\" --target \"%s\"%s", exe, title, reject ? L" --reject" : L"");
+    STARTUPINFOW si = { sizeof si };
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &c->pi)) return false;
+    AllowSetForegroundWindow(c->pi.dwProcessId);
+    WaitForInputIdle(c->pi.hProcess, 5000);
+    for (int i = 0; i < 200 && !c->hwnd; i++) { c->hwnd = FindWindowW(TARGET_CLASS, title); if (!c->hwnd) Sleep(10); }
+    return c->hwnd != NULL;
+}
+
+static void stop_child(child *c) {
+    if (c->hwnd && IsWindow(c->hwnd)) PostMessageW(c->hwnd, WM_CLOSE, 0, 0);
+    if (c->pi.hProcess) {
+        if (WaitForSingleObject(c->pi.hProcess, 3000) != WAIT_OBJECT_0) TerminateProcess(c->pi.hProcess, 1);
+        CloseHandle(c->pi.hProcess);
+        CloseHandle(c->pi.hThread);
+    }
+    memset(c, 0, sizeof *c);
+}
+
+/* Puts a window in the foreground the way a user click would. */
+static bool make_foreground(HWND w) {
+    for (int i = 0; i < 20; i++) {
+        if (GetForegroundWindow() == w) return true;
+        /* A synthetic Alt press lets this process move the foreground (documented
+         * SetForegroundWindow rule: the last input event came from this process). */
+        INPUT in[2];
+        memset(in, 0, sizeof in);
+        in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU;
+        in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_MENU; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, in, sizeof in[0]);
+        SetForegroundWindow(w);
+        pump(50);
+    }
+    return GetForegroundWindow() == w;
+}
+
+static HKL find_loaded(const wchar_t *klid) {
+    HKL h = LoadKeyboardLayoutW(klid, KLF_NOTELLSHELL);
+    return h;
+}
+
+static bool wait_layout(DWORD thread, HKL want, double timeout_ms, double *elapsed) {
+    double t0 = now_ms();
+    for (;;) {
+        if (ls_kb_thread_layout(thread) == want) { if (elapsed) *elapsed = now_ms() - t0; return true; }
+        if (now_ms() - t0 > timeout_ms) { if (elapsed) *elapsed = now_ms() - t0; return false; }
+        Sleep(1);
+    }
+}
+
+static void click_at(int x, int y) {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    INPUT in[3];
+    memset(in, 0, sizeof in);
+    in[0].type = INPUT_MOUSE;
+    in[0].mi.dx = (LONG)(((double)(x - vx) + 0.5) * 65535.0 / (double)(vw - 1));
+    in[0].mi.dy = (LONG)(((double)(y - vy) + 0.5) * 65535.0 / (double)(vh - 1));
+    in[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+    in[2].type = INPUT_MOUSE; in[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in[0], sizeof in[0]);
+    pump(60);
+    SendInput(2, &in[1], sizeof in[0]);
+}
+
+static void type_key(WORD vk) {
+    INPUT in[2];
+    memset(in, 0, sizeof in);
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
+    in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = vk; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof in[0]);
+}
+
+/* Saves a screen region as a 24-bit BMP (test evidence only; the app never captures the screen). */
+static void save_screen(const char *name, int x, int y, int w, int h) {
+    if (!g_out) return;
+    HDC screen = GetDC(NULL), mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HBITMAP dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HGDIOBJ old = SelectObject(mem, dib);
+    BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
+    GdiFlush();
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\%s.bmp", g_out, name);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        BITMAPFILEHEADER fh;
+        memset(&fh, 0, sizeof fh);
+        fh.bfType = 0x4D42;
+        fh.bfOffBits = sizeof fh + sizeof bi.bmiHeader;
+        fh.bfSize = fh.bfOffBits + (DWORD)(w * h * 4);
+        fwrite(&fh, sizeof fh, 1, f);
+        fwrite(&bi.bmiHeader, sizeof bi.bmiHeader, 1, f);
+        fwrite(bits, 4, (size_t)w * h, f);
+        fclose(f);
+    }
+    SelectObject(mem, old);
+    DeleteObject(dib);
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+}
+
+static COLORREF screen_px(int x, int y) {
+    HDC s = GetDC(NULL);
+    COLORREF c = GetPixel(s, x, y);
+    ReleaseDC(NULL, s);
+    return c;
+}
+static int color_dist(COLORREF a, COLORREF b) {
+    return abs((int)GetRValue(a) - GetRValue(b)) + abs((int)GetGValue(a) - GetGValue(b)) + abs((int)GetBValue(a) - GetBValue(b));
+}
+
+/* ======================================================================
+ * Tests
+ * ====================================================================== */
+
+static HKL g_en, g_fa, g_de, g_dvorak;
+
+TEST(enumerate_and_label_layouts) {
+    ls_layout_list l;
+    ls_kb_enumerate(&l);
+    CHECK(l.count >= 3);
+    CHECK(ls_kb_index_of(&l, g_fa) >= 0);
+    CHECK(ls_kb_index_of(&l, g_de) >= 0);
+    int fa = ls_kb_index_of(&l, g_fa);
+    if (fa >= 0) { CHECK_STR(l.items[fa].label, "FA"); CHECK(l.items[fa].name[0] != 0); }
+    for (int i = 0; i < l.count; i++) {
+        printf("    layout %d: %08llX %-6s %ls\n", i, (unsigned long long)(ULONG_PTR)l.items[i].hkl, l.items[i].label, l.items[i].name);
+        for (int j = i + 1; j < l.count; j++) CHECK(strcmp(l.items[i].label, l.items[j].label) != 0);
+    }
+}
+
+TEST(duplicate_language_layouts_stay_distinct) {
+    if (!g_dvorak) { NOT_RUN("duplicate_language_layouts_stay_distinct", "US-Dvorak could not be loaded"); return; }
+    ls_layout_list l;
+    ls_kb_enumerate(&l);
+    int a = ls_kb_index_of(&l, g_en), b = ls_kb_index_of(&l, g_dvorak);
+    CHECK(a >= 0 && b >= 0 && a != b);
+    if (a >= 0 && b >= 0) {
+        CHECK(strcmp(l.items[a].label, l.items[b].label) != 0);
+        CHECK(wcscmp(l.items[a].name, l.items[b].name) != 0);
+        printf("    US: %s (%ls), Dvorak: %s (%ls)\n", l.items[a].label, l.items[a].name, l.items[b].label, l.items[b].name);
+    }
+}
+
+TEST(dynamic_removal_and_addition) {
+    ls_layout_list before, after, again;
+    ls_kb_enumerate(&before);
+    CHECK(UnloadKeyboardLayout(g_de));
+    ls_kb_enumerate(&after);
+    CHECK(!ls_kb_same_list(&before, &after));
+    CHECK(ls_kb_index_of(&after, g_de) < 0);
+    CHECK(after.count == before.count - 1);
+    g_de = find_loaded(L"00000407");
+    ls_kb_enumerate(&again);
+    CHECK(ls_kb_index_of(&again, g_de) >= 0);
+    CHECK(again.count == before.count);
+}
+
+TEST(invalid_targets_are_refused) {
+    HWND w = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    DestroyWindow(w);
+    CHECK(ls_kb_request(w, g_fa) == LS_SWITCH_NO_TARGET);
+    CHECK(ls_kb_request(NULL, g_fa) == LS_SWITCH_NO_TARGET);
+    CHECK(ls_kb_thread_layout(0) == NULL);
+}
+
+TEST(switch_foreground_app_and_keep_typing) {
+    child c;
+    CHECK(start_child(&c, L"LangSwitch target A", false));
+    if (!make_foreground(c.hwnd)) { NOT_RUN("switch_foreground_app_and_keep_typing", "no interactive foreground"); stop_child(&c); return; }
+    pump(100);
+    ls_kb_target t = ls_kb_query();
+    CHECK(t.valid);
+    CHECK(t.top == c.hwnd);
+    CHECK(t.process == c.pi.dwProcessId);
+    CHECK(t.thread == c.pi.dwThreadId);
+    CHECK(t.focus != c.hwnd);                       /* the edit control */
+    /* start from English, then ask for Persian */
+    ls_kb_request(t.top, g_en);
+    CHECK(wait_layout(t.thread, g_en, 1000, NULL));
+    double ms = 0;
+    CHECK(ls_kb_request(t.top, g_fa) == LS_SWITCH_SENT);
+    bool ok = wait_layout(t.thread, g_fa, 1000, &ms);
+    CHECK(ok);
+    printf("    switch verified in %.1f ms\n", ms);
+    CHECK(ms < 200);
+    CHECK(GetForegroundWindow() == c.hwnd);
+    /* The user keeps typing without clicking: 'A' becomes a Persian letter. */
+    type_key('A');
+    pump(150);
+    wchar_t text[16] = L"";
+    GetWindowTextW(GetDlgItem(c.hwnd, 1), text, 16);
+    printf("    typed text: U+%04X\n", (unsigned)text[0]);
+    CHECK(text[0] == 0x0634);                       /* ARABIC LETTER SHEEN: 'A' on the Persian layout */
+    ls_kb_query();
+    stop_child(&c);
+}
+
+TEST(per_application_layouts_follow_foreground) {
+    child a, b;
+    CHECK(start_child(&a, L"LangSwitch target B1", false));
+    CHECK(start_child(&b, L"LangSwitch target B2", false));
+    if (!make_foreground(a.hwnd)) { NOT_RUN("per_application_layouts_follow_foreground", "no interactive foreground"); stop_child(&a); stop_child(&b); return; }
+    ls_kb_request(a.hwnd, g_de);
+    wait_layout(a.pi.dwThreadId, g_de, 1000, NULL);
+    CHECK(ls_kb_query().hkl == g_de);
+    if (make_foreground(b.hwnd)) {
+        ls_kb_request(b.hwnd, g_fa);
+        wait_layout(b.pi.dwThreadId, g_fa, 1000, NULL);
+        ls_kb_target t = ls_kb_query();
+        CHECK(t.top == b.hwnd);
+        CHECK(t.hkl == g_fa);
+        /* Whether A kept German depends on "Let me use a different input method
+         * for each app window"; either way detection reads A's own thread. */
+        if (make_foreground(a.hwnd)) {
+            ls_kb_target ta = ls_kb_query();
+            CHECK(ta.top == a.hwnd);
+            CHECK(ta.hkl == ls_kb_thread_layout(a.pi.dwThreadId));
+            printf("    A shows %08llX after returning (per-app setting decides)\n", (unsigned long long)(ULONG_PTR)ta.hkl);
+        }
+    }
+    stop_child(&a);
+    stop_child(&b);
+}
+
+TEST(rejected_switch_keeps_real_state) {
+    child c;
+    CHECK(start_child(&c, L"LangSwitch target R", true));
+    if (!make_foreground(c.hwnd)) { NOT_RUN("rejected_switch_keeps_real_state", "no interactive foreground"); stop_child(&c); return; }
+    pump(100);
+    ls_kb_target t = ls_kb_query();
+    HKL before = t.hkl;
+    HKL want = before == g_fa ? g_de : g_fa;
+    CHECK(ls_kb_request(t.top, want) == LS_SWITCH_SENT);   /* posting succeeds... */
+    CHECK(!wait_layout(t.thread, want, 600, NULL));         /* ...the switch does not */
+    CHECK(ls_kb_query().hkl == before);                     /* verified state is unchanged */
+    stop_child(&c);
+}
+
+static bool g_overlay_clicked;
+static LRESULT CALLBACK overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_LBUTTONDOWN) g_overlay_clicked = true;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+TEST(overlay_window_does_not_take_focus) {
+    child c;
+    CHECK(start_child(&c, L"LangSwitch target O", false));
+    if (!make_foreground(c.hwnd)) { NOT_RUN("overlay_window_does_not_take_focus", "no interactive foreground"); stop_child(&c); return; }
+    pump(100);
+
+    /* The real overlay code with the real capsule drawn by CUI. */
+    cui_sw_renderer *sw = cui_sw_create();
+    cui_ctx *ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(sw), .no_default_fonts = true });
+    cui_font font = cui_font_load_file(ui, "C:\\Windows\\Fonts\\seguisb.ttf");
+    CHECK(font >= 0);
+    ls_overlay o;
+    CHECK(ls_overlay_create(&o, GetModuleHandleW(NULL), overlay_proc, NULL));
+    ls_appearance ap;
+    ls_appearance_init();
+    ls_appearance_read(&ap);
+    printf("    accent %02X%02X%02X (WinRT: %s), dark: %d, high contrast: %d, reduced motion: %d\n",
+           ap.accent.r, ap.accent.g, ap.accent.b, ap.accent_from_winrt ? "yes" : "no", ap.dark, ap.high_contrast, ap.reduced_motion);
+    CHECK(ap.accent_from_winrt);
+    ls_view v;
+    memset(&v, 0, sizeof v);
+    v.count = 2; v.labels[0] = "EN"; v.labels[1] = "FA"; v.active = 0; v.font = font;
+    v.palette = ls_appearance_palette(&ap);
+    ls_geometry geo;
+    ls_ui_measure(ui, &v, &geo);
+    cui_set_viewport(ui, geo.width, geo.height, 1.0f);
+    cui_begin_frame(ui, 0);
+    ls_ui_frame(ui, &v);
+    cui_end_frame(ui);
+    const cui_draw_data *dd = cui_get_draw_data(ui);
+    CHECK(ls_overlay_resize_bitmap(&o, dd->width_px, dd->height_px));
+    cui_sw_render(sw, dd, o.bits, o.w, o.h, o.w * 4, CUI_SW_BGRA);
+    CHECK(ls_overlay_present(&o, 300, 120, 255));
+    ls_overlay_show(&o, true);
+    pump(100);
+
+    LONG_PTR ex = GetWindowLongPtrW(o.hwnd, GWL_EXSTYLE);
+    CHECK((ex & WS_EX_TOOLWINDOW) != 0);           /* no taskbar button, no Alt+Tab */
+    CHECK((ex & WS_EX_NOACTIVATE) != 0);
+    CHECK((ex & WS_EX_TOPMOST) != 0);
+    CHECK((ex & WS_EX_LAYERED) != 0);
+    CHECK((ex & WS_EX_APPWINDOW) == 0);
+    CHECK((ex & WS_EX_TRANSPARENT) == 0);
+    CHECK(GetWindow(o.hwnd, GW_OWNER) == NULL);
+    CHECK(GetForegroundWindow() == c.hwnd);        /* showing it took nothing */
+
+    /* Inside the capsule the overlay is hit; the transparent corner is not. */
+    POINT inside = { 300 + o.w / 2, 120 + o.h / 2 }, corner = { 300, 120 };
+    CHECK(WindowFromPoint(inside) == o.hwnd);
+    CHECK(WindowFromPoint(corner) != o.hwnd);
+
+    GUITHREADINFO before = { sizeof before };
+    GetGUIThreadInfo(c.pi.dwThreadId, &before);
+    g_overlay_clicked = false;
+    click_at(inside.x, inside.y);
+    pump(200);
+    CHECK(g_overlay_clicked);                       /* the overlay receives the click */
+    CHECK(GetForegroundWindow() == c.hwnd);         /* the app keeps the foreground */
+    GUITHREADINFO after = { sizeof after };
+    GetGUIThreadInfo(c.pi.dwThreadId, &after);
+    CHECK(after.hwndFocus == before.hwndFocus);     /* and its keyboard focus */
+    CHECK(after.hwndFocus == GetDlgItem(c.hwnd, 1));
+    save_screen("native-overlay-test", 280, 100, o.w + 40, o.h + 40);
+
+    ls_overlay_destroy(&o);
+    cui_destroy(ui);
+    cui_sw_destroy(sw);
+    stop_child(&c);
+}
+
+TEST(startup_registration_roundtrip) {
+    const wchar_t *name = L"LangSwitch.Test";
+    ls_startup_set_named(name, false);
+    CHECK(!ls_startup_enabled_named(name));
+    CHECK(ls_startup_set_named(name, true));
+    CHECK(ls_startup_enabled_named(name));
+    wchar_t value[MAX_PATH * 2];
+    DWORD bytes = sizeof value;
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, LS_RUN_KEY, name, RRF_RT_REG_SZ, NULL, value, &bytes) == ERROR_SUCCESS);
+    CHECK(value[0] == L'"' && value[wcslen(value) - 1] == L'"');
+    CHECK(ls_startup_set_named(name, false));
+    CHECK(!ls_startup_enabled_named(name));
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, LS_RUN_KEY, name, RRF_RT_REG_SZ, NULL, value, &bytes) != ERROR_SUCCESS);
+}
+
+TEST(tray_icon_add_and_remove) {
+    if (!FindWindowW(L"Shell_TrayWnd", NULL)) { NOT_RUN("tray_icon_add_and_remove", "no Explorer taskbar"); return; }
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, NULL, NULL);
+    HICON icon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    CHECK(ls_tray_add(w, icon));
+    CHECK(ls_tray_add(w, icon));      /* second add (as after TaskbarCreated) updates it */
+    ls_tray_remove(w);
+    NOTIFYICONDATAW nid = { sizeof nid };
+    nid.hWnd = w; nid.uID = 1;
+    CHECK(!Shell_NotifyIconW(NIM_DELETE, &nid));   /* already gone */
+    DestroyWindow(w);
+}
+
+/* ---- the real executable ---- */
+
+static const wchar_t *g_app;
+
+static bool launch_app(PROCESS_INFORMATION *pi) {
+    wchar_t cmd[MAX_PATH * 2];
+    swprintf(cmd, MAX_PATH * 2, L"\"%s\"", g_app);
+    STARTUPINFOW si = { sizeof si };
+    return CreateProcessW(g_app, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, pi) != 0;
+}
+
+static HWND find_overlay_of(DWORD pid) {
+    HWND w = NULL;
+    while ((w = FindWindowExW(NULL, w, LS_OVERLAY_CLASS, NULL)) != NULL) {
+        DWORD p = 0;
+        GetWindowThreadProcessId(w, &p);
+        if (p == pid) return w;
+    }
+    return NULL;
+}
+
+TEST(real_app_lifecycle_and_measurements) {
+    if (!g_app) { NOT_RUN("real_app_lifecycle_and_measurements", "LangSwitch.exe path not given"); return; }
+    child c;
+    CHECK(start_child(&c, L"LangSwitch target E", false));
+    make_foreground(c.hwnd);
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+
+    PROCESS_INFORMATION pi;
+    double t0 = now_ms();
+    CHECK(launch_app(&pi));
+    HWND ov = NULL;
+    while (now_ms() - t0 < 5000) {
+        ov = find_overlay_of(pi.dwProcessId);
+        if (ov && IsWindowVisible(ov)) break;
+        Sleep(2);
+    }
+    double startup = now_ms() - t0;
+    CHECK(ov && IsWindowVisible(ov));
+    printf("    startup to visible overlay: %.0f ms\n", startup);
+    if (!ov) { TerminateProcess(pi.hProcess, 1); stop_child(&c); return; }
+
+    LONG_PTR ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);
+    CHECK((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED)) ==
+          (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED));
+    CHECK(GetForegroundWindow() != ov);
+    RECT r;
+    GetWindowRect(ov, &r);
+    HMONITOR mon = MonitorFromWindow(ov, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof mi };
+    GetMonitorInfoW(mon, &mi);
+    int mid = (mi.rcWork.left + mi.rcWork.right) / 2;
+    printf("    overlay at (%ld,%ld) %ldx%ld, work area center x %d\n", r.left, r.top, r.right - r.left, r.bottom - r.top, mid);
+    CHECK(abs((int)((r.left + r.right) / 2) - mid) <= 1);   /* top-center */
+    CHECK(r.top > mi.rcWork.top && r.top < mi.rcWork.top + 40);
+
+    /* second instance exits at once and leaves one overlay */
+    PROCESS_INFORMATION pi2;
+    CHECK(launch_app(&pi2));
+    CHECK(WaitForSingleObject(pi2.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD code2 = 1;
+    GetExitCodeProcess(pi2.hProcess, &code2);
+    CHECK(code2 == 0);
+    CloseHandle(pi2.hProcess); CloseHandle(pi2.hThread);
+    CHECK(find_overlay_of(pi.dwProcessId) == ov);
+
+    pump(1500);
+    save_screen("app-idle", r.left - 20, r.top - 12, r.right - r.left + 40, r.bottom - r.top + 24);
+
+    /* synchronization latency: the user changes the layout outside LangSwitch;
+     * time until the overlay's pixels over the new segment change. */
+    if (GetForegroundWindow() == c.hwnd) {
+        int w = r.right - r.left, h = r.bottom - r.top;
+        /* sample beside the label in the second segment (index of FA unknown: sample all segments' left edges) */
+        POINT samples[LS_MAX_LAYOUTS];
+        int n = 0;
+        ls_layout_list l;
+        ls_kb_enumerate(&l);
+        float scale = (float)h / LS_HEIGHT_DIP;
+        float seg = ((float)w / scale - 2 * LS_PADDING_DIP - (float)(l.count - 1) * LS_GAP_DIP) / (float)l.count;
+        for (int i = 0; i < l.count && n < LS_MAX_LAYOUTS; i++, n++) {
+            samples[n].x = r.left + (LONG)((LS_PADDING_DIP + (float)i * (seg + LS_GAP_DIP) + 5) * scale);
+            samples[n].y = r.top + h / 2;
+        }
+        int fa = ls_kb_index_of(&l, g_fa);
+        if (fa >= 0) {
+            COLORREF base = screen_px(samples[fa].x, samples[fa].y);
+            ls_kb_request(c.hwnd, g_fa);      /* external change: not through LangSwitch */
+            double s0 = now_ms(), seen = -1;
+            while (now_ms() - s0 < 1500) {
+                if (color_dist(screen_px(samples[fa].x, samples[fa].y), base) > 24) { seen = now_ms() - s0; break; }
+                Sleep(2);
+            }
+            if (seen >= 0) printf("    external change visible on the overlay after %.0f ms\n", seen);
+            else printf("    external change: no pixel change seen within 1500 ms\n");
+            CHECK(seen >= 0 && seen < 250);
+            pump(600);
+            save_screen("app-idle-fa", r.left - 20, r.top - 12, w + 40, h + 24);
+
+            /* hover */
+            SetCursorPos(samples[0].x + 4, samples[0].y);
+            pump(500);
+            save_screen("app-hover", r.left - 20, r.top - 12, w + 40, h + 24);
+
+            /* clicking the first segment switches the app, which keeps focus */
+            HKL first = l.items[0].hkl;
+            click_at(samples[0].x + 4, samples[0].y);
+            double ms = 0;
+            bool switched = wait_layout(c.pi.dwThreadId, first, 1500, &ms);
+            CHECK(switched);
+            printf("    click on segment 0 switched the target in %.0f ms (from mouse up, incl. input delivery)\n", ms);
+            CHECK(GetForegroundWindow() == c.hwnd);
+            pump(400);
+            save_screen("app-after-click", r.left - 20, r.top - 12, w + 40, h + 24);
+            SetCursorPos(0, mi.rcWork.bottom - 5);
+        }
+    } else {
+        NOT_RUN("sync latency / click switching on the real app", "no interactive foreground");
+    }
+
+    /* idle cost over 10 seconds, after the pointer left */
+    pump(1000);
+    FILETIME c0, e0, k0, u0, k1, u1;
+    GetProcessTimes(pi.hProcess, &c0, &e0, &k0, &u0);
+    double w0 = now_ms();
+    Sleep(10000);
+    GetProcessTimes(pi.hProcess, &c0, &e0, &k1, &u1);
+    double wall = now_ms() - w0;
+    ULONGLONG cpu100ns = (((ULONGLONG)k1.dwHighDateTime << 32 | k1.dwLowDateTime) - ((ULONGLONG)k0.dwHighDateTime << 32 | k0.dwLowDateTime)) +
+                         (((ULONGLONG)u1.dwHighDateTime << 32 | u1.dwLowDateTime) - ((ULONGLONG)u0.dwHighDateTime << 32 | u0.dwLowDateTime));
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    double cpu_ms = (double)cpu100ns / 10000.0;
+    double pct_total = cpu_ms / wall * 100.0 / (double)si.dwNumberOfProcessors;
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    memset(&pmc, 0, sizeof pmc);
+    pmc.cb = sizeof pmc;
+    GetProcessMemoryInfo(pi.hProcess, (PROCESS_MEMORY_COUNTERS *)&pmc, sizeof pmc);
+    printf("    idle CPU over %.1f s: %.1f ms CPU = %.4f%% of total CPU (%lu logical processors)\n",
+           wall / 1000.0, cpu_ms, pct_total, si.dwNumberOfProcessors);
+    printf("    working set: %.2f MB (peak %.2f MB), private: %.2f MB\n", pmc.WorkingSetSize / 1048576.0,
+           pmc.PeakWorkingSetSize / 1048576.0, pmc.PrivateUsage / 1048576.0);
+    CHECK(pct_total < 0.1);
+    CHECK(pmc.WorkingSetSize < 15u * 1024 * 1024);
+    DWORD handles = 0;
+    GetProcessHandleCount(pi.hProcess, &handles);
+    printf("    handles: %lu, GDI objects: %lu, USER objects: %lu\n", handles,
+           GetGuiResources(pi.hProcess, GR_GDIOBJECTS), GetGuiResources(pi.hProcess, GR_USEROBJECTS));
+
+    /* graceful shutdown through the tray window (what Exit does) */
+    HWND tray = NULL;
+    while ((tray = FindWindowExW(NULL, tray, L"LangSwitch.Tray", NULL)) != NULL) {
+        DWORD p = 0;
+        GetWindowThreadProcessId(tray, &p);
+        if (p == pi.dwProcessId) break;
+    }
+    CHECK(tray != NULL);
+    if (tray) PostMessageW(tray, WM_CLOSE, 0, 0);
+    CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CHECK(code == 0);
+    CHECK(find_overlay_of(pi.dwProcessId) == NULL);
+    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    stop_child(&c);
+}
+
+int wmain(int argc, wchar_t **argv) {
+    if (argc >= 3 && wcscmp(argv[1], L"--target") == 0)
+        return run_target(argv[2], argc >= 4 && wcscmp(argv[3], L"--reject") == 0);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    static char out[MAX_PATH];
+    for (int i = 1; i < argc; i++) {
+        if (wcsstr(argv[i], L".exe")) g_app = argv[i];
+        else { WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, out, MAX_PATH, NULL, NULL); g_out = out; }
+    }
+
+    /* Test layouts for this session: English (US), Persian, German, US-Dvorak. */
+    g_en = find_loaded(L"00000409");
+    g_fa = find_loaded(L"00000429");
+    g_de = find_loaded(L"00000407");
+    g_dvorak = find_loaded(L"00010409");
+    printf("loaded layouts: en %p, fa %p, de %p, dvorak %p\n\n", (void *)g_en, (void *)g_fa, (void *)g_de, (void *)g_dvorak);
+    if (!g_en || !g_fa || !g_de) { fprintf(stderr, "cannot load the test keyboard layouts\n"); return 77; }
+
+    RUN(enumerate_and_label_layouts);
+    RUN(duplicate_language_layouts_stay_distinct);
+    RUN(dynamic_removal_and_addition);
+    RUN(invalid_targets_are_refused);
+    RUN(switch_foreground_app_and_keep_typing);
+    RUN(per_application_layouts_follow_foreground);
+    RUN(rejected_switch_keeps_real_state);
+    RUN(overlay_window_does_not_take_focus);
+    RUN(startup_registration_roundtrip);
+    RUN(tray_icon_add_and_remove);
+    RUN(real_app_lifecycle_and_measurements);
+    printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");
+    g_not_run++;
+    printf("\n%d not run\n", g_not_run);
+    return TEST_SUMMARY();
+}

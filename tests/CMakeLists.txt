@@ -1,0 +1,30 @@
+add_executable(test_logic test_logic.c)
+target_link_libraries(test_logic PRIVATE ls_logic)
+ls_warnings(test_logic)
+add_test(NAME logic COMMAND test_logic)
+
+# The capsule drawn by CUI's software renderer. On Windows it uses the real
+# font (Segoe UI Semibold); elsewhere CUI's own Inter, for development.
+if(WIN32)
+    set(LS_TEST_FONT "C:/Windows/Fonts/seguisb.ttf")
+else()
+    set(LS_TEST_FONT "${cui_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf")
+endif()
+add_executable(test_ui test_ui.c)
+target_link_libraries(test_ui PRIVATE ls_ui)
+ls_warnings(test_ui)
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/ui-previews)
+add_test(NAME ui COMMAND test_ui ${LS_TEST_FONT} ${CMAKE_BINARY_DIR}/ui-previews)
+
+if(WIN32)
+    # Native integration: real windows, real keyboard layouts, separate process.
+    add_executable(test_native test_native.c)
+    target_link_libraries(test_native PRIVATE ls_win)
+    ls_warnings(test_native)
+    if(NOT MSVC)
+        target_link_options(test_native PRIVATE -municode)
+    endif()
+    file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/native-evidence)
+    add_test(NAME native COMMAND test_native $<TARGET_FILE:LangSwitch> ${CMAKE_BINARY_DIR}/native-evidence)
+    set_tests_properties(native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
