@@ -48,6 +48,17 @@ static int ls__to_utf8(const uint32_t *c, int n, char *out, int cap) {
     return o;
 }
 
+/* Punctuation stripped from an English token before checking it as typed:
+ * only what cannot be a Persian letter key ([ ] ' ; , are letters there,
+ * except a trailing , or ; which English uses after a word). */
+static void ls__core_en_src(const ls__u32s *s, int *b, int *e) {
+    *b = 0; *e = s->n;
+    while (*b < *e && s->c[*b] < 0x80 && strchr(".!?:\"()", (int)s->c[*b])) (*b)++;
+    while (*e > *b && s->c[*e - 1] < 0x80 && strchr(".!?:\"()", (int)s->c[*e - 1])) (*e)--;
+    if (*e > *b + 1 && (s->c[*e - 1] == ',' || s->c[*e - 1] == ';')) (*e)--;
+    while (*e > *b && s->c[*e - 1] < 0x80 && strchr(".!?:\"()", (int)s->c[*e - 1])) (*e)--;
+}
+
 /* [*b, *e) without edge punctuation. */
 static void ls__core(const ls__u32s *s, bool fa, int *b, int *e) {
     *b = 0; *e = s->n;
@@ -113,8 +124,28 @@ bool ls_is_protected(const char *tok, int len) {
 /* lexical validity                                                       */
 
 /* Frequency class + 1 of an English word with a sensible case shape, or 0. */
+static int ls__en_valid1(const uint32_t *c, int n);
 static int ls__en_valid(const uint32_t *c, int n) {
+    /* hyphenated compounds: every part a word (T-shirts, ex-con, well-known) */
+    for (int i = 1; i + 1 < n; i++)
+        if (c[i] == '-') {
+            int a = ls__en_valid1(c, i), b = ls__en_valid(c + i + 1, n - i - 1);
+            if (!a && i == 1 && ((c[0] >= 'a' && c[0] <= 'z') || (c[0] >= 'A' && c[0] <= 'Z'))) a = 1;   /* T-shirt, X-ray */
+            return a && b ? (a < b ? a : b) : 0;
+        }
+    return ls__en_valid1(c, n);
+}
+
+static int ls__en_valid1(const uint32_t *c, int n) {
     if (n <= 0 || n > 40) return 0;
+    /* I'm, I've, I'll, I'd: the pronoun's contractions are common */
+    if (n >= 3 && c[0] == 'I' && c[1] == '\'' && n <= 4) {
+        static const char *ok[] = { "m", "ve", "ll", "d" };
+        for (int k = 0; k < 4; k++) {
+            int L = (int)strlen(ok[k]);
+            if (n - 2 == L) { bool m = true; for (int j = 0; j < L; j++) if (c[2 + j] != (uint32_t)ok[k][j]) m = false; if (m) return 13; }
+        }
+    }
     char w[48];
     int lowers = 0, uppers = 0;
     for (int i = 0; i < n; i++) {
@@ -124,6 +155,8 @@ static int ls__en_valid(const uint32_t *c, int n) {
         w[i] = (char)c[i];
     }
     bool title = uppers == 1 && c[0] >= 'A' && c[0] <= 'Z';
+    if (n == 1 && !(c[0] == 'a' || c[0] == 'A' || c[0] == 'I')) return 0;   /* lone letters are not words */
+    if (n == 1 && c[0] == 'I') return 16;
     if (uppers && lowers && !title) return 0;                            /* hELLO: not a word as typed */
     int f = ls_lex_lookup(LS_LANG_EN, w, n);
     if (!f) return 0;
@@ -150,6 +183,7 @@ static int ls__fa_flags(const uint32_t *c, int n) {
 /* Persian word validity, with a conservative suffix check. */
 static int ls__fa_valid(const uint32_t *c, int n) {
     if (n <= 0) return 0;
+    if (ls__fa_mark(c[0])) return 0;                 /* no Persian word starts with a diacritic */
     for (int i = 0; i < n; i++) if (!ls__fa_letter(c[i]) && c[i] != 0x200C && !ls__fa_mark(c[i])) return 0;
     int v = ls__fa_lookup_cls(c, n);
     if (v) return v;
@@ -180,7 +214,7 @@ static bool ls__fa_plausible(const uint32_t *c, int n) {
     int letters = 0;
     for (int i = 0; i < n; i++) {
         if (ls__fa_letter(c[i])) letters++;
-        else if (!(c[i] == 0x200C || ls__edge_fa(c[i]))) return false;
+        else if (!(c[i] == 0x200C || ls__edge_fa(c[i]) || ls__fa_mark(c[i]))) return false;
     }
     return letters > 0;
 }
@@ -306,6 +340,37 @@ static void ls__fa_mi_zwnj(ls__u32s *s, int b, int *e) {
     (*e)++;
 }
 
+/* Protected-pattern check that knows the layout: in a Latin token, a
+ * character that is a Persian letter or punctuation key (], &, T, # on some
+ * layouts) is part of a wrong-layout word, not of an identifier. A token in
+ * the technical list, or written in capitals only, is checked as typed. */
+static bool ls__protected_for(ls__ctx *x, const ls__u32s *src, bool to_fa, const char *tok, int len) {
+    if (ls_is_protected(tok, len) == false) return false;
+    if (!to_fa) return true;
+    int lowers = 0;
+    for (int i = 0; i < src->n; i++) if (src->c[i] >= 'a' && src->c[i] <= 'z') lowers++;
+    if (lowers == 0) return true;                                   /* API, NASA, HTTP */
+    char low[64];
+    int ln = 0;
+    for (int i = 0; i < src->n && ln < 63; i++) {
+        uint32_t c = src->c[i];
+        if (!(ls__latin(c))) { ln = 0; break; }
+        low[ln++] = (char)(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    }
+    low[ln] = 0;
+    for (size_t k = 0; ln && k < sizeof ls__tech / sizeof ls__tech[0]; k++) if (!strcmp(low, ls__tech[k])) return true;
+    char buf[LS__TOK * 4];
+    int o = 0;
+    for (int i = 0; i < src->n; i++) {
+        uint32_t c = src->c[i], m;
+        if (!ls__latin(c) || (c >= 'A' && c <= 'Z')) {
+            if (ls_map_char(x->en, x->fa, c, &m) == LS_MAP_OK && (ls__fa_letter(m) || ls__edge_fa(m) || ls__fa_mark(m))) c = 'a';
+        }
+        o += ls_utf8_encode(c, buf + o, (int)sizeof buf - o - 1);
+    }
+    return ls_is_protected(buf, o);
+}
+
 static void ls__classify(ls__ctx *x, ls__token *t, ls_lang only_target) {
     ls__u32s src;
     ls__from_utf8(x->in + t->start, t->end - t->start, &src);
@@ -319,10 +384,10 @@ static void ls__classify(ls__ctx *x, ls__token *t, ls_lang only_target) {
         t->ctx_word = !to_fa ? ls__fa_valid(src.c + b, e - b) > 0 : ls__en_valid(src.c + b, e - b) > 0;
         return;
     }
-    if (ls_is_protected(x->in + t->start, t->end - t->start)) { t->v = LS_V_KEEP_PROTECTED; return; }
+    if (ls__protected_for(x, &src, to_fa, x->in + t->start, t->end - t->start)) { t->v = LS_V_KEEP_PROTECTED; return; }
 
     int sb, se;
-    ls__core(&src, !to_fa, &sb, &se);
+    if (to_fa) ls__core_en_src(&src, &sb, &se); else ls__core(&src, true, &sb, &se);
     t->src_cls = to_fa ? ls__en_valid(src.c + sb, se - sb) : ls__fa_valid(src.c + sb, se - sb);
     if (!to_fa && t->src_cls == 0) {
         /* A Persian-script token that is a real word in the context sense (for
@@ -354,7 +419,7 @@ static void ls__classify(ls__ctx *x, ls__token *t, ls_lang only_target) {
         bool strong = (letters >= 4 && T >= 3) || (letters == 3 && T >= 5) || (letters == 2 && T >= 9) || (letters >= 6 && T >= 2);
         t->v = (strong && !t->map_issue && plausible) ? LS_V_CONVERT_STRONG : LS_V_CONVERT_WEAK;
     } else if (S && T) {
-        if (T >= S + 6 && letters >= 3 && plausible) t->v = LS_V_CONVERT_WEAK;
+        if (T >= S + 6 && (letters >= 3 || T >= S + 8) && plausible) t->v = LS_V_CONVERT_WEAK;
         else if (S >= T + 2) t->v = LS_V_KEEP_VALID;                  /* clearly a word as typed */
         else t->v = LS_V_AMBIGUOUS;
     } else {
@@ -395,16 +460,26 @@ static void ls__context_pass(ls__ctx *x) {
             b->v = LS_V_CONVERT_STRONG;
         }
     }
+    for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < x->n; i++) {
         ls__token *t = &x->t[i];
-        if (t->v != LS_V_AMBIGUOUS) continue;
-        bool near = false;
-        for (int d = -1; d <= 1; d += 2) {
+        if (t->space || !t->mapped.n) continue;
+        ls__token *nb[2] = { NULL, NULL };       /* left, right neighbours (same line) */
+        for (int d = -1, k = 0; d <= 1; d += 2, k++) {
             int j = i + d;
-            while (j >= 0 && j < x->n && x->t[j].space) j += d;
-            if (j >= 0 && j < x->n && x->t[j].v == LS_V_CONVERT_STRONG && x->t[j].script == t->script) near = true;
+            while (j >= 0 && j < x->n && x->t[j].space && !memchr(x->in + x->t[j].start, '\n', (size_t)(x->t[j].end - x->t[j].start))) j += d;
+            if (j >= 0 && j < x->n && !x->t[j].space && x->t[j].script == t->script) nb[k] = &x->t[j];
         }
-        if (near && t->tgt_cls >= t->src_cls + 2) t->v = LS_V_CONVERT_WEAK;
+        bool strong_near = (nb[0] && nb[0]->v == LS_V_CONVERT_STRONG) || (nb[1] && nb[1]->v == LS_V_CONVERT_STRONG);
+        bool weak_near = (nb[0] && ls__is_convert(nb[0]->v)) || (nb[1] && ls__is_convert(nb[1]->v));
+        if (t->v == LS_V_AMBIGUOUS) {
+            if ((strong_near && t->tgt_cls >= t->src_cls + 2) || (weak_near && t->tgt_cls >= t->src_cls + 4)) t->v = LS_V_CONVERT_WEAK;
+        } else if (t->v == LS_V_KEEP_VALID && t->tgt_cls >= 3) {
+            /* a word that reads both ways, inside a clear wrong-layout run */
+            bool left = nb[0] && nb[0]->v == LS_V_CONVERT_STRONG;
+            bool right = !nb[1] || nb[1]->v == LS_V_CONVERT_STRONG || nb[1]->v == LS_V_KEEP_PROTECTED;
+            if (left && right) t->v = LS_V_CONVERT_WEAK;
+        }
     }
 }
 
@@ -539,11 +614,32 @@ bool ls_correct(const char *in, int len, const ls_correct_opts *opts, ls_correct
     out->from = dir == LS__SCRIPT_LATIN ? LS_LANG_EN : LS_LANG_FA;
     out->to = dir == LS__SCRIPT_LATIN ? LS_LANG_FA : LS_LANG_EN;
     out->converted = strong + weak + unknown + ambig;
+    /* Wrong-layout typing comes in runs. A short conversion standing next to
+     * words that are valid as typed is more likely a typo or a name in the
+     * user's language than a layout mistake. */
+    bool beside_valid = false;
+    for (int d = -1; d <= 1; d += 2) {
+        int j = d < 0 ? a - 1 : b + 1;
+        while (j >= 0 && j < x.n && x.t[j].space) j += d;
+        if (j >= 0 && j < x.n && x.t[j].script == dir && x.t[j].v == LS_V_KEEP_VALID) beside_valid = true;
+    }
+    int max_letters = 0;
+    for (int i = a; i <= b; i++) {
+        if (!x.t[i].convert) continue;
+        int l = 0;
+        for (int k = 0; k < x.t[i].mapped.n; k++) if (ls__latin(x.t[i].mapped.c[k]) || ls__fa_letter(x.t[i].mapped.c[k])) l++;
+        if (l > max_letters) max_letters = l;
+    }
     if (strong >= 2 && unknown == 0 && ambig == 0 && weak <= 1 && letters >= 6 && !issue) out->confidence = LS_CONF_HIGH;
     else if ((strong >= 1 && unknown + ambig <= strong) || (weak >= 1 && ctx && unknown == 0) || (weak >= 2 && unknown == 0 && ambig == 0))
         out->confidence = LS_CONF_MEDIUM;
     else out->confidence = LS_CONF_LOW;
     if (issue && out->confidence == LS_CONF_HIGH) out->confidence = LS_CONF_MEDIUM;
+    if (beside_valid) {
+        if (out->converted == 1 && !(strong == 1 && max_letters >= 4 && x.t[last].tgt_cls >= 6)) out->confidence = LS_CONF_LOW;
+        else if (max_letters <= 3) out->confidence = LS_CONF_LOW;
+        else if (out->confidence == LS_CONF_HIGH && out->converted < 3) out->confidence = LS_CONF_MEDIUM;
+    }
     return ls__fill(&x, a, b + 1, out);
 }
 

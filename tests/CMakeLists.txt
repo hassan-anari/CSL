@@ -49,3 +49,14 @@ if(WIN32)
     endif()
     add_test(NAME keymap_dump COMMAND keymap_dump 00000409 00000809 00000429 00050429)
 endif()
+
+# Independent accuracy evaluation (tools/eval_accuracy.c): a measurement, not
+# a pass/fail gate. Reports land in the build directory and the CI evidence.
+add_executable(eval_accuracy ${PROJECT_SOURCE_DIR}/tools/eval_accuracy.c)
+target_link_libraries(eval_accuracy PRIVATE ls_correct)
+if(NOT MSVC)
+    target_link_libraries(eval_accuracy PRIVATE m)
+endif()
+ls_warnings(eval_accuracy)
+add_test(NAME accuracy_dev COMMAND eval_accuracy ${PROJECT_SOURCE_DIR}/data/lexicon.bin ${PROJECT_SOURCE_DIR}/data/eval dev ${CMAKE_BINARY_DIR}/accuracy-dev.md)
+add_test(NAME accuracy_test COMMAND eval_accuracy ${PROJECT_SOURCE_DIR}/data/lexicon.bin ${PROJECT_SOURCE_DIR}/data/eval test ${CMAKE_BINARY_DIR}/accuracy-test.md)
