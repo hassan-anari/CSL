@@ -1067,7 +1067,7 @@ TEST(real_app_correction) {
     /* Notepad on the runner, if present */
     {
         wchar_t np[MAX_PATH];
-        GetWindowsDirectoryW(np, MAX_PATH);
+        if (!GetWindowsDirectoryW(np, MAX_PATH)) np[0] = 0;
         wcscat(np, L"\\notepad.exe");
         STARTUPINFOW si = { sizeof si };
         PROCESS_INFORMATION npi;
@@ -1168,7 +1168,7 @@ int wmain(int argc, wchar_t **argv) {
         FILE *lf = _wfopen(g_lexicon, L"rb");
         static char *lex;
         long ln = 0;
-        if (lf) { fseek(lf, 0, SEEK_END); ln = ftell(lf); fseek(lf, 0, SEEK_SET); lex = malloc((size_t)ln); if (lex) fread(lex, 1, (size_t)ln, lf); fclose(lf); }
+        if (lf) { fseek(lf, 0, SEEK_END); ln = ftell(lf); fseek(lf, 0, SEEK_SET); lex = malloc((size_t)ln); if (lex && fread(lex, 1, (size_t)ln, lf) != (size_t)ln) ln = 0; fclose(lf); }
         if (!lex || !ls_lex_init(lex, (size_t)ln)) printf("lexicon not loaded\n");
     }
     RUN(manual_correction_single_word_and_layout);
