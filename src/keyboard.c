@@ -59,6 +59,12 @@ static bool ls__klid(HKL hkl, wchar_t klid[KL_NAMELENGTH]) {
     return true;
 }
 
+uint32_t ls_kb_klid(HKL hkl) {
+    wchar_t klid[KL_NAMELENGTH];
+    if (!ls__klid(hkl, klid)) return 0;
+    return (uint32_t)wcstoul(klid, NULL, 16);
+}
+
 static void ls__layout_name(HKL hkl, wchar_t *out, size_t cap) {
     out[0] = 0;
     wchar_t klid[KL_NAMELENGTH];
@@ -109,6 +115,7 @@ void ls_kb_enumerate(ls_layout_list *out) {
     char labels[LS_MAX_LAYOUTS][LS_LABEL_MAX];
     for (int i = 0; i < n; i++) {
         out->items[i].hkl = hkls[i];
+        out->items[i].klid = ls_kb_klid(hkls[i]);
         ls__describe(hkls[i], &info[i], out->items[i].name, sizeof out->items[i].name / sizeof(wchar_t));
     }
     ls_make_labels(info, n, labels);

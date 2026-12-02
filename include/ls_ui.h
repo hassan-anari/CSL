@@ -29,6 +29,24 @@ typedef struct ls_palette {
     bool reduced_motion;      /* animations snap */
 } ls_palette;
 
+/* A correction surface in the island (same visual system as the switcher). */
+typedef enum ls_notice_kind { LS_NOTICE_NONE = 0, LS_NOTICE_SUGGESTION, LS_NOTICE_RESULT } ls_notice_kind;
+
+typedef struct ls_notice {
+    ls_notice_kind kind;
+    const char *from_label, *to_label;  /* "EN", "FA" */
+    const char *original;               /* UTF-8, bounded preview */
+    const char *corrected;              /* UTF-8, bounded preview */
+    bool cut;                           /* previews are shortened */
+    const char *message;                /* result: "Corrected", "Layout not switched", ... */
+    bool success;
+} ls_notice;
+
+#define LS_NOTICE_MAX_WIDTH_DIP   340.0f
+#define LS_NOTICE_MIN_WIDTH_DIP   220.0f
+#define LS_NOTICE_PAD_DIP          12.0f
+#define LS_NOTICE_LINES             3     /* corrected text: lines shown before "…" */
+
 /* What the capsule shows this frame. */
 typedef struct ls_view {
     int count;
@@ -36,6 +54,7 @@ typedef struct ls_view {
     int active;                           /* index of the verified active layout, -1 if unknown */
     cui_font font;
     ls_palette palette;
+    ls_notice notice;
 } ls_view;
 
 typedef struct ls_frame_result {
@@ -50,6 +69,8 @@ typedef struct ls_frame_result {
                            * testing and input always agree */
     float island_radius;  /* lower corner radius of `island` (DIP) */
     float wake_after;     /* seconds until a timed change (collapse delay), < 0 none */
+    bool apply, dismiss;  /* suggestion buttons clicked this frame */
+    float notice_progress;/* 0 switcher .. 1 correction surface */
 } ls_frame_result;
 
 #define LS_SWITCH_DURATION    0.22f    /* accent pill slide */

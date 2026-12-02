@@ -126,6 +126,8 @@ typedef struct ls_island {
     double leave_time;      /* when the pointer left while open; < 0 when inside */
     float progress;         /* expansion as last drawn (kept by the UI) */
     int right_press;        /* segment a right button press started on, or -1 (kept by the UI) */
+    float notice_progress;  /* correction surface as last drawn (kept by the UI) */
+    float notice_w, notice_h; /* its last size, so it can shrink back smoothly */
 } ls_island;
 
 typedef struct ls_island_input {

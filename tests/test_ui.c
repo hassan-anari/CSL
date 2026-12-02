@@ -26,6 +26,7 @@ typedef struct harness {
 } harness;
 
 static const char *g_font_path;
+static const char *g_fa_font_path;   /* a font with Persian glyphs (fallback), optional */
 static const char *g_out_dir;
 
 static ls_palette palette_dark(ls_rgb accent) {
@@ -58,6 +59,10 @@ static bool h_init(harness *h, float scale) {
     h->font = cui_font_load_file(h->ui, g_font_path);
     if (h->font < 0) return false;
     cui_font_set_role(h->ui, CUI_FONT_BODY, h->font);
+    if (g_fa_font_path) {
+        cui_font fa = cui_font_load_file(h->ui, g_fa_font_path);
+        if (fa >= 0 && fa != h->font) cui_font_add_fallback(h->ui, h->font, fa);
+    }
     h->scale = scale;
     ls_island_init(&h->island);
     return true;
@@ -542,10 +547,146 @@ TEST(high_contrast_is_opaque) {
     h_free(&h);
 }
 
+
+static ls_view view_suggestion(const char *orig, const char *corr) {
+    ls_view v = view2(0, palette_dark(ACCENT_BLUE));
+    v.notice.kind = LS_NOTICE_SUGGESTION;
+    v.notice.from_label = "EN"; v.notice.to_label = "FA";
+    v.notice.original = orig; v.notice.corrected = corr;
+    return v;
+}
+
+TEST(suggestion_surface_opens_from_the_island) {
+    harness h;
+    CHECK(h_init(&h, 1.0f));
+    ls_view v = view2(0, palette_dark(ACCENT_BLUE));
+    h_settle(&h, &v);
+    ls_view s = view_suggestion("sghl lk nhvl thvsd ld k,dsl", "سلام من دارم فارسی می\xE2\x80\x8Cنویسم");
+    float t = 0, t95 = -1;
+    int bad = 0;
+    for (int i = 0; i < 60; i++) {
+        h_frame(&h, &s, 1.0f / 60.0f);
+        t += 1.0f / 60.0f;
+        if (t95 < 0 && h.last.notice_progress >= 0.95f) t95 = t;
+        if (h_outside_pixels(&h) != 0) bad++;
+        if (fabsf(h.last.island.x + h.last.island.w / 2 - h.cw / 2) > 0.01f || h.last.island.y != 0) bad++;
+    }
+    printf("    suggestion surface 95%% open after %.0f ms\n", t95 * 1000);
+    CHECK(bad == 0);
+    CHECK(t95 > 0.1f && t95 < 0.35f);
+    CHECK(h.last.state == LS_ISLAND_CORRECTION_SUGGESTION);
+    CHECK(h.last.island.w >= LS_NOTICE_MIN_WIDTH_DIP - 0.5f && h.last.island.w <= LS_NOTICE_MAX_WIDTH_DIP + 0.5f);
+    CHECK(h.last.island.h > LS_HEIGHT_DIP);
+    CHECK(!cui_needs_redraw(h.ui));                    /* settled: no continuous rendering */
+    h_png(&h, "island-suggestion-aggregated");
+    /* leaving does not close a pending suggestion */
+    cui_input_mouse_leave(h.ui);
+    h_run_until_idle(&h, &s);
+    CHECK(h.last.state == LS_ISLAND_CORRECTION_SUGGESTION);
+    h_free(&h);
+}
+
+TEST(suggestion_buttons) {
+    harness h;
+    CHECK(h_init(&h, 1.25f));
+    ls_view s = view_suggestion("sghl lk", "سلام من");
+    h_settle(&h, &s);
+    /* the Apply button is the accent */
+    float nx = (h.cw - h.last.island.w) * 0.5f;
+    int accent = 0;
+    for (float y = h.last.island.h - 34; y < h.last.island.h - 10; y += 1)
+        for (float x = nx + h.last.island.w - 70; x < nx + h.last.island.w - 14; x += 1)
+            if (near_rgb(h_px(&h, x, y), ACCENT_BLUE, 30)) accent++;
+    CHECK(accent > 100);
+    h_png(&h, "island-suggestion-fa");
+    /* click Apply */
+    float ax = nx + h.last.island.w - LS_NOTICE_PAD_DIP - 10, ay = h.last.island.h - 10 - 14;
+    cui_input_mouse_move(h.ui, ax, ay);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    CHECK(h.last.apply && !h.last.dismiss);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    CHECK(!h.last.apply);
+    /* click Dismiss (left of Apply) */
+    cui_input_mouse_move(h.ui, ax - 95, ay);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, true);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    cui_input_mouse_button(h.ui, CUI_MOUSE_LEFT, false);
+    h_frame(&h, &s, 1.0f / 60.0f);
+    CHECK(h.last.dismiss && !h.last.apply);
+    /* gone: back to the switcher, the surface shrinks away */
+    ls_view v = view2(0, palette_dark(ACCENT_BLUE));
+    cui_input_mouse_leave(h.ui);
+    h_run_until_idle(&h, &v);
+    CHECK(h.last.notice_progress < 0.001f);
+    CHECK(h.last.state == LS_ISLAND_COLLAPSED);
+    CHECK_NEAR(h.last.island.w, 70, 0.05);
+    h_free(&h);
+}
+
+TEST(mixed_and_long_suggestions_stay_bounded) {
+    harness h;
+    CHECK(h_init(&h, 1.0f));
+    ls_view s = view_suggestion("sghl API", "سلام API");
+    h_settle(&h, &s);
+    CHECK(h_outside_pixels(&h) == 0);
+    h_png(&h, "island-suggestion-mixed");
+    static char lng[2000];
+    lng[0] = 0;
+    for (int i = 0; i < 30; i++) strcat(lng, "سلام من دارم فارسی می\xE2\x80\x8Cنویسم ");
+    ls_view l = view_suggestion("sghl lk nhvl thvsd ld k,dsl ...", lng);
+    h_settle(&h, &l);
+    CHECK(h.last.island.w <= LS_NOTICE_MAX_WIDTH_DIP + 0.5f);
+    CHECK(h.last.island.h < 200);                      /* bounded preview: 3 lines and an ellipsis */
+    CHECK(h_outside_pixels(&h) == 0);
+    h_png(&h, "island-suggestion-long");
+    h_free(&h);
+}
+
+TEST(result_surface) {
+    harness h;
+    CHECK(h_init(&h, 1.0f));
+    ls_view v = view2(1, palette_dark(ACCENT_BLUE));
+    v.notice.kind = LS_NOTICE_RESULT;
+    v.notice.message = "Corrected \xC2\xB7 FA";
+    v.notice.success = true;
+    h_settle(&h, &v);
+    CHECK(h.last.state == LS_ISLAND_CORRECTION_RESULT);
+    CHECK(h.last.island.h < LS_HEIGHT_DIP);
+    CHECK(h_outside_pixels(&h) == 0);
+    h_png(&h, "island-result");
+    h_free(&h);
+}
+
+TEST(persian_text_is_shaped) {
+    if (!g_fa_font_path) { printf("    not run: no Persian font given\n"); return; }
+    harness h;
+    CHECK(h_init(&h, 1.0f));
+    cui_font fa = cui_font_load_file(h.ui, g_fa_font_path);
+    CHECK(fa >= 0);
+    const char *word = "سلام";
+    float joined = cui_measure_text(h.ui, fa, 15, word, (int)strlen(word)).width;
+    float isolated = 0;
+    const char *letters[] = { "س", "ل", "ا", "م" };
+    for (int i = 0; i < 4; i++) isolated += cui_measure_text(h.ui, fa, 15, letters[i], (int)strlen(letters[i])).width;
+    printf("    \"سلام\" shaped %.1f DIP, isolated letters %.1f DIP\n", joined, isolated);
+    CHECK(joined > 0 && joined < isolated * 0.95f);    /* joining forms are narrower than isolated ones */
+    /* ZWNJ breaks the join: می‌نویسم is wider than مینویسم */
+    float zw = cui_measure_text(h.ui, fa, 15, "می\xE2\x80\x8Cنویسم", (int)strlen("می\xE2\x80\x8Cنویسم")).width;
+    float nz = cui_measure_text(h.ui, fa, 15, "مینویسم", (int)strlen("مینویسم")).width;
+    CHECK(zw > nz);
+    h_free(&h);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_ui <font.ttf> [png dir]\n"); return 2; }
     g_font_path = argv[1];
     g_out_dir = argc > 2 ? argv[2] : NULL;
+    g_fa_font_path = argc > 3 ? argv[3] : NULL;
     RUN(collapsed_island_at_every_dpi);
     RUN(collapsed_shows_only_the_active_language_in_accent);
     RUN(hover_expands_in_about_200ms);
@@ -562,5 +703,10 @@ int main(int argc, char **argv) {
     RUN(clicks_and_right_clicks_report_segments);
     RUN(dynamic_width_three_and_four_languages);
     RUN(high_contrast_is_opaque);
+    RUN(suggestion_surface_opens_from_the_island);
+    RUN(suggestion_buttons);
+    RUN(mixed_and_long_suggestions_stay_bounded);
+    RUN(result_surface);
+    RUN(persian_text_is_shaped);
     return TEST_SUMMARY();
 }

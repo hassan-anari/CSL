@@ -28,6 +28,7 @@ set(LS_CUI_COMMIT "f9597a30d3bba4f7ef3e0f918e31c28bdcd4d2a3")   # tag v1.5.0
 
 set(CUI_WITH_APP OFF CACHE BOOL "" FORCE)        # LangSwitch hosts its own Win32 window
 set(CUI_DEFAULT_FONTS OFF CACHE BOOL "" FORCE)   # Segoe UI comes from Windows
+set(CUI_TEXT_SHAPING ON CACHE BOOL "" FORCE)     # Persian (Arabic-script) shaping and bidi for suggestions
 set(CUI_STB_IMAGE OFF CACHE BOOL "" FORCE)       # no images
 set(CUI_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(CUI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -89,9 +90,9 @@ ls_warnings(ls_ui)
 
 if(WIN32)
     enable_language(RC)
-    add_library(ls_win STATIC src/keyboard.c src/window.c src/appearance.c src/tray.c)
+    add_library(ls_win STATIC src/keyboard.c src/window.c src/appearance.c src/tray.c src/editor.c src/fixer.c src/prefs.c)
     target_include_directories(ls_win PUBLIC include)
-    target_link_libraries(ls_win PUBLIC ls_ui ls_correct user32 gdi32 shell32 shcore advapi32 comctl32 ole32 dwmapi psapi)
+    target_link_libraries(ls_win PUBLIC ls_ui ls_correct user32 gdi32 shell32 shcore advapi32 comctl32 ole32 dwmapi psapi wtsapi32)
     target_compile_definitions(ls_win PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
     ls_warnings(ls_win)
 

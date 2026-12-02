@@ -8,6 +8,7 @@
 
 #include "ls_logic.h"
 #include "ls_ui.h"
+#include "ls_correct.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -19,6 +20,7 @@ extern "C" {
 
 typedef struct ls_layout {
     HKL hkl;                        /* the layout's identity; never merged */
+    uint32_t klid;                  /* 0x00000409, 0x00050429, ... (0 when unknown) */
     char label[LS_LABEL_MAX];       /* short UTF-8 label: EN, FA, EN-US, EN2 */
     wchar_t name[128];              /* tooltip: "Persian (Iran) - Persian" */
 } ls_layout;
@@ -141,12 +143,25 @@ void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls
 #define LS_WM_TRAY      (WM_APP + 1)
 #define LS_WM_SHOW      (WM_APP + 2)   /* another instance asks this one to show */
 
-enum { LS_CMD_TOGGLE = 1001, LS_CMD_STARTUP = 1002, LS_CMD_EXIT = 1003 };
+enum {
+    LS_CMD_TOGGLE = 1001, LS_CMD_STARTUP = 1002, LS_CMD_EXIT = 1003,
+    LS_CMD_SMART_OFF = 1004, LS_CMD_SMART_SUGGEST = 1005, LS_CMD_SMART_AUTO = 1006, LS_CMD_PAUSE_APP = 1007
+};
+
+/* What the tray menu shows. */
+typedef struct ls_tray_state {
+    bool overlay_visible, startup_enabled;
+    int smart_mode;              /* ls_smart_mode */
+    bool auto_available;         /* Automatic passed its acceptance gate */
+    const wchar_t *app;          /* the application smart correction can be paused for, or NULL */
+    bool app_paused;
+    const wchar_t *note;         /* e.g. a shortcut that could not be registered, or NULL */
+} ls_tray_state;
 
 bool ls_tray_add(HWND owner, HICON icon);
 void ls_tray_remove(HWND owner);
 /* Shows the menu at the cursor; returns the chosen LS_CMD_* or 0. */
-int ls_tray_menu(HWND owner, bool overlay_visible, bool startup_enabled);
+int ls_tray_menu(HWND owner, const ls_tray_state *st);
 
 #define LS_RUN_KEY   L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define LS_RUN_VALUE L"LangSwitch"
@@ -157,6 +172,144 @@ bool ls_startup_set(bool enable);
 /* Same, for tests: an explicit value name. */
 bool ls_startup_enabled_named(const wchar_t *value_name);
 bool ls_startup_set_named(const wchar_t *value_name, bool enable);
+
+/* ======================================================================
+ * editor.c: editor capability model and the Win32 edit adapter
+ * ====================================================================== */
+
+#define LS_SEL_MAX        4000     /* UTF-16 units of selected text handled */
+#define LS_EDIT_MAX       8192     /* UTF-16 units read around a selection (its lines) */
+#define LS_CONTEXT_CHARS  256      /* smart correction: characters before the caret */
+
+typedef enum ls_editor_kind { LS_EDITOR_NONE = 0, LS_EDITOR_WIN32_EDIT, LS_EDITOR_UIA } ls_editor_kind;
+
+typedef struct ls_editor {
+    ls_editor_kind kind;
+    HWND top, focus;
+    DWORD pid, tid;
+    wchar_t cls[64];
+    bool rich, multiline;
+    bool editable, readonly, password;
+    bool can_get_selection, can_replace, can_verify, can_undo, can_observe;
+} ls_editor;
+
+typedef struct ls_selection {
+    bool valid;
+    int start, end, len;             /* character positions (UTF-16 units) */
+    wchar_t text[LS_SEL_MAX + 1];
+    int line0, line1, base;          /* lines read and the index of line0 */
+    wchar_t context[LS_EDIT_MAX];
+    int context_len;
+} ls_selection;
+
+typedef struct ls_caret_context {
+    bool valid;
+    int start, caret, len;           /* text = [start, caret) on the caret's line, at most LS_CONTEXT_CHARS */
+    wchar_t text[LS_CONTEXT_CHARS + 1];
+    bool after_caret_is_space;
+} ls_caret_context;
+
+typedef enum ls_replace_status {
+    LS_REPLACE_OK = 0,           /* replaced and verified */
+    LS_REPLACE_UNVERIFIED,       /* sent, but the result could not be confirmed */
+    LS_REPLACE_TARGET_CHANGED,   /* window, control, selection or text changed: nothing sent */
+    LS_REPLACE_FAILED,           /* nothing to do, or the editor refused */
+    LS_REPLACE_UNSUPPORTED
+} ls_replace_status;
+
+/* Identifies the focused control of the foreground window and what can be
+ * done with it. Returns false when there is no usable foreground control. */
+bool ls_editor_probe(ls_editor *e);
+/* Is `e` still the foreground, focused, editable control? */
+bool ls_editor_same_target(const ls_editor *e);
+bool ls_editor_get_selection(const ls_editor *e, ls_selection *sel);
+/* Replaces exactly `expect` (re-checked first) with `with` as one undoable edit and verifies it. */
+ls_replace_status ls_editor_replace(const ls_editor *e, const ls_selection *expect, const wchar_t *with, int with_len);
+bool ls_editor_read_at(const ls_editor *e, int pos, int len, wchar_t *out);
+bool ls_editor_select(const ls_editor *e, int start, int end);
+/* Smart correction: the text before the caret on its line (bounded). */
+bool ls_editor_caret_context(const ls_editor *e, ls_caret_context *c);
+
+/* ======================================================================
+ * keyboard.c additions
+ * ====================================================================== */
+
+/* KLID of a layout handle as a number (0x00050429), 0 when unknown. */
+uint32_t ls_kb_klid(HKL hkl);
+
+/* ======================================================================
+ * prefs.c: non-sensitive preferences (HKCU\Software\LangSwitch)
+ * ====================================================================== */
+
+typedef enum ls_smart_mode { LS_SMART_OFF = 0, LS_SMART_SUGGEST = 1, LS_SMART_AUTO = 2 } ls_smart_mode;
+
+#define LS_PREFS_KEY L"Software\\LangSwitch"
+#define LS_MAX_EXCLUDED 32
+
+typedef struct ls_prefs {
+    ls_smart_mode smart;
+    int excluded_count;
+    wchar_t excluded[LS_MAX_EXCLUDED][64];   /* executable names, lower case */
+} ls_prefs;
+
+void ls_prefs_load(ls_prefs *p);
+bool ls_prefs_save(const ls_prefs *p);
+bool ls_prefs_is_excluded(const ls_prefs *p, const wchar_t *exe);
+void ls_prefs_toggle_excluded(ls_prefs *p, const wchar_t *exe);
+/* The executable file name (lower case) of a process, "" when unknown. */
+void ls_process_exe(DWORD pid, wchar_t *out, int cap);
+
+/* ======================================================================
+ * fixer.c: correction transactions and Instant Undo
+ * ====================================================================== */
+
+typedef enum ls_fix_state {
+    LS_FIX_NONE = 0,
+    LS_FIX_READY,          /* clear result: apply at once */
+    LS_FIX_PREVIEW,        /* show it in the island; apply only on Apply */
+    LS_FIX_APPLIED,        /* applied (or tried) once: never again */
+    LS_FIX_NOTHING,        /* nothing to correct */
+    LS_FIX_DECLINED        /* not eligible: reason says why; nothing touched */
+} ls_fix_state;
+
+typedef struct ls_fix {
+    ls_fix_state state;
+    const char *reason;                     /* short, for the island (never user text) */
+    bool smart;
+    ls_editor ed;
+    ls_selection sel;                       /* manual: the verified selection */
+    int span_start, caret;                  /* the span in the editor (UTF-16 units) */
+    wchar_t original[LS_SEL_MAX + 1], corrected[LS_SEL_MAX + 1];
+    int olen, clen;
+    char preview_from[600], preview_to[600];/* bounded UTF-8 previews for the island */
+    bool preview_cut;
+    ls_lang from, to;
+    const ls_keymap *en, *fa;
+    HKL target_hkl, previous_hkl;
+    ls_confidence confidence;
+    ls_replace_status text;                 /* outcome of the replacement */
+    uint32_t fingerprint;                   /* smart: identifies the span for dismissal */
+} ls_fix;
+
+/* Manual: the selection of the focused control, to `target` (LS_LANG_NONE:
+ * the other language of the selection). */
+void ls_fix_manual(ls_fix *f, ls_lang target, const ls_layout_list *list, HKL current);
+/* Smart: the wrong-layout segment ending at the caret, if any. */
+void ls_fix_smart(ls_fix *f, const ls_prefs *prefs, const ls_layout_list *list, HKL current);
+/* Replaces once (re-checking everything) and records the undo step. */
+ls_replace_status ls_fix_apply(ls_fix *f);
+/* Instant Undo of the last correction; *restore_layout gets the layout to go back to. */
+bool ls_fix_undo(HKL *restore_layout, const char **reason);
+void ls_fix_forget_undo(void);
+ls_lang ls_fix_layout_lang(const ls_layout *l);
+
+/* ======================================================================
+ * Lexicon resource
+ * ====================================================================== */
+
+#define LS_LEXICON_RESOURCE 2
+/* Maps the embedded lexicon (RCDATA) on first use. */
+bool ls_lexicon_load(void);
 
 #ifdef __cplusplus
 }

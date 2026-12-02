@@ -19,6 +19,8 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <stdio.h>
+#include <wtsapi32.h>
 #include <string.h>
 
 #define LS_TRAY_CLASS      L"LangSwitch.Tray"
@@ -33,6 +35,18 @@
 #define LS_VERIFY_MS       15
 #define LS_VERIFY_FALLBACK_MS 150     /* then ask the focus window directly, once */
 #define LS_VERIFY_TIMEOUT_MS  600
+#define LS_TIMER_SMART     4          /* smart correction: typing pause */
+#define LS_TIMER_NOTICE    5          /* result surface: back to the switcher */
+#define LS_TIMER_EXPIRE    6          /* a suggestion nobody acted on */
+#define LS_SMART_PAUSE_MS  700
+#define LS_RESULT_MS       1600
+#define LS_SUGGEST_EXPIRE_MS 12000
+#define LS_HOTKEY_FIX      1          /* Ctrl+Alt+Space: correct the selection */
+#define LS_HOTKEY_UNDO     2          /* Ctrl+Alt+Backspace: undo the last correction */
+
+/* Automatic smart correction stays locked until the independent accuracy
+ * evaluation (docs/accuracy-report.md) meets its acceptance targets. */
+#define LS_AUTO_GATE_PASSED 0
 
 typedef struct ls_pending {
     bool active;
@@ -72,6 +86,18 @@ static struct {
 
     bool want_visible;
     bool anim_timer;
+
+    /* correction */
+    ls_prefs prefs;
+    ls_fix fix;                 /* the pending suggestion / last transaction */
+    bool fix_switching;         /* waiting to verify the layout after a replacement */
+    ls_notice notice;
+    char notice_msg[64];
+    HWINEVENTHOOK text_hook, focus_hook;
+    bool hotkey_fix, hotkey_undo;
+    uint32_t dismissed[8];
+    int dismissed_next;
+    DWORD last_app_pid;         /* foreground application other than LangSwitch */
     unsigned poll_count;
     LARGE_INTEGER qpf, last_frame;
 } g;
@@ -102,10 +128,15 @@ static ls_view ls__view(void) {
     v.active = g.active;
     v.font = g.font;
     v.palette = g.palette;
+    v.notice = g.notice;
     return v;
 }
 
 static void ls__request_switch(int index);
+static void ls__fix_from_segment(int index);
+static void ls__fix_apply_pending(void);
+static void ls__fix_dismiss(void);
+static void ls__fix_result_layout(bool switched);
 
 /* Layouts whose short label does not identify them alone (EN-US, EN1, ...):
  * the only ones that get a tooltip. */
@@ -169,6 +200,9 @@ static void ls__render(void) {
     if (!more && g.anim_timer) { KillTimer(g.tray, LS_TIMER_ANIM); g.anim_timer = false; }
 
     if (res.clicked >= 0) ls__request_switch(res.clicked);
+    if (res.right_clicked >= 0) ls__fix_from_segment(res.right_clicked);
+    if (res.apply) ls__fix_apply_pending();
+    if (res.dismiss) ls__fix_dismiss();
 }
 
 /* Re-reads the layout list; returns true when it changed. */
@@ -256,8 +290,178 @@ static void ls__verify_tick(void) {
     if (done) {
         g.pending.active = false;
         KillTimer(g.tray, LS_TIMER_VERIFY);
+        if (g.fix_switching) {
+            g.fix_switching = false;
+            ls__fix_result_layout(now == g.pending.want);
+        }
     }
     ls__sync(false);   /* the indicator follows Windows either way */
+}
+
+/* ---- correction ---- */
+
+static const char *ls__lang_label(ls_lang l) { return l == LS_LANG_FA ? "FA" : l == LS_LANG_EN ? "EN" : "?"; }
+
+static void ls__show_result(const char *msg, bool ok) {
+    snprintf(g.notice_msg, sizeof g.notice_msg, "%s", msg);
+    memset(&g.notice, 0, sizeof g.notice);
+    g.notice.kind = LS_NOTICE_RESULT;
+    g.notice.message = g.notice_msg;
+    g.notice.success = ok;
+    KillTimer(g.tray, LS_TIMER_EXPIRE);
+    SetTimer(g.tray, LS_TIMER_NOTICE, LS_RESULT_MS, NULL);
+    ls__render();
+}
+
+static void ls__clear_notice(void) {
+    if (g.notice.kind == LS_NOTICE_NONE) return;
+    memset(&g.notice, 0, sizeof g.notice);
+    KillTimer(g.tray, LS_TIMER_NOTICE);
+    KillTimer(g.tray, LS_TIMER_EXPIRE);
+    ls__render();
+}
+
+static void ls__show_suggestion(void) {
+    memset(&g.notice, 0, sizeof g.notice);
+    g.notice.kind = LS_NOTICE_SUGGESTION;
+    g.notice.from_label = ls__lang_label(g.fix.from);
+    g.notice.to_label = ls__lang_label(g.fix.to);
+    g.notice.original = g.fix.preview_from;
+    g.notice.corrected = g.fix.preview_to;
+    g.notice.cut = g.fix.preview_cut;
+    KillTimer(g.tray, LS_TIMER_NOTICE);
+    SetTimer(g.tray, LS_TIMER_EXPIRE, LS_SUGGEST_EXPIRE_MS, NULL);   /* re-armed while it is updated */
+    ls__render();
+}
+
+/* Text and layout are separate outcomes: success is only both verified. */
+static void ls__fix_result_layout(bool switched) {
+    char msg[64];
+    if (switched) snprintf(msg, sizeof msg, "Corrected \xC2\xB7 %s", ls__lang_label(g.fix.to));
+    else snprintf(msg, sizeof msg, "Text corrected; layout not switched");
+    ls__show_result(msg, switched);
+}
+
+static void ls__fix_after_replace(ls_replace_status st) {
+    switch (st) {
+    case LS_REPLACE_OK: break;
+    case LS_REPLACE_UNVERIFIED: ls__show_result("Not verified - check the text", false); return;
+    case LS_REPLACE_TARGET_CHANGED: ls__show_result("Text changed - nothing done", false); return;
+    default: ls__show_result("Could not correct here", false); return;
+    }
+    /* switch the focused app to the target layout, verified like a click */
+    int idx = ls_kb_index_of(&g.layouts, g.fix.target_hkl);
+    ls_kb_target t = ls_kb_query();
+    if (idx < 0) { ls__fix_result_layout(false); return; }
+    if (t.valid && t.hkl == g.fix.target_hkl) { ls__fix_result_layout(true); return; }
+    g.fix_switching = true;
+    ls__request_switch(idx);
+    if (!g.pending.active) { g.fix_switching = false; ls__fix_result_layout(false); }
+}
+
+static void ls__fix_start(ls_lang target) {
+    ls_kb_target t = ls_kb_query();
+    if (!t.valid || t.process == g.pid) { ls__show_result("No text field", false); return; }
+    ls__clear_notice();
+    ls_fix_manual(&g.fix, target, &g.layouts, t.hkl);
+    g.fix.previous_hkl = t.hkl;
+    if (g.fix.state == LS_FIX_READY) ls__fix_after_replace(ls_fix_apply(&g.fix));
+    else if (g.fix.state == LS_FIX_PREVIEW) ls__show_suggestion();
+    else ls__show_result(g.fix.reason ? g.fix.reason : "Nothing to correct", false);
+}
+
+static void ls__fix_from_segment(int index) {
+    if (index < 0 || index >= g.layouts.count) return;
+    ls_lang target = ls_fix_layout_lang(&g.layouts.items[index]);
+    if (target == LS_LANG_NONE) { ls__show_result("Correction: English and Persian only", false); return; }
+    ls__fix_start(target);
+}
+
+static void ls__fix_apply_pending(void) {
+    if (g.notice.kind != LS_NOTICE_SUGGESTION || g.fix.state != LS_FIX_PREVIEW) return;
+    ls_kb_target t = ls_kb_query();
+    g.fix.previous_hkl = t.valid ? t.hkl : NULL;
+    ls__fix_after_replace(ls_fix_apply(&g.fix));
+}
+
+static void ls__fix_dismiss(void) {
+    if (g.fix.smart && g.fix.fingerprint) {
+        g.dismissed[g.dismissed_next] = g.fix.fingerprint;     /* not shown again for the same text */
+        g.dismissed_next = (g.dismissed_next + 1) % 8;
+    }
+    SecureZeroMemory(&g.fix, sizeof g.fix);
+    ls__clear_notice();
+}
+
+static void ls__undo(void) {
+    HKL back = NULL;
+    const char *reason = "";
+    bool ok = ls_fix_undo(&back, &reason);
+    if (ok && back) {
+        int idx = ls_kb_index_of(&g.layouts, back);
+        if (idx >= 0) ls__request_switch(idx);
+    }
+    ls__show_result(reason, ok);
+}
+
+static bool ls__dismissed(uint32_t fp) {
+    for (int i = 0; i < 8; i++) if (fp && g.dismissed[i] == fp) return true;
+    return false;
+}
+
+/* Smart: after a typing pause, look at the text before the caret. */
+static void ls__smart_tick(void) {
+    KillTimer(g.tray, LS_TIMER_SMART);
+    if (g.prefs.smart == LS_SMART_OFF || !g.want_visible) return;
+    if (g.notice.kind == LS_NOTICE_SUGGESTION && !g.fix.smart) return;   /* a manual preview waits for the user */
+    ls_kb_target t = ls_kb_query();
+    if (!t.valid || t.process == g.pid) return;
+    static ls_fix f;
+    ls_fix_smart(&f, &g.prefs, &g.layouts, t.hkl);
+    if (f.state == LS_FIX_PREVIEW && !ls__dismissed(f.fingerprint)) {
+        bool update = g.notice.kind == LS_NOTICE_SUGGESTION;   /* one suggestion, updated in place */
+        g.fix = f;
+        g.fix.previous_hkl = t.hkl;
+        (void)update;
+        ls__show_suggestion();
+    } else if (g.notice.kind == LS_NOTICE_SUGGESTION && g.fix.smart) {
+        SecureZeroMemory(&g.fix, sizeof g.fix);                 /* stale: the text moved on */
+        ls__clear_notice();
+    }
+    SecureZeroMemory(&f, sizeof f);
+}
+
+static void CALLBACK ls__on_text_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG obj, LONG child, DWORD thread, DWORD time) {
+    (void)hook; (void)child; (void)thread; (void)time;
+    if (event == EVENT_OBJECT_FOCUS) {
+        if (g.notice.kind == LS_NOTICE_SUGGESTION && g.fix.smart && hwnd != g.fix.ed.focus) ls__fix_dismiss();
+        return;
+    }
+    if (!(event == EVENT_OBJECT_VALUECHANGE || (event == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_CARET))) return;
+    /* only the focused control of the foreground window counts */
+    HWND fg = GetForegroundWindow();
+    GUITHREADINFO gi;
+    memset(&gi, 0, sizeof gi);
+    gi.cbSize = sizeof gi;
+    if (!fg || !GetGUIThreadInfo(GetWindowThreadProcessId(fg, NULL), &gi) || gi.hwndFocus != hwnd) return;
+    SetTimer(g.tray, LS_TIMER_SMART, LS_SMART_PAUSE_MS, NULL);       /* debounce: restart the pause */
+}
+
+/* Observation exists only while smart correction is on. */
+static void ls__smart_apply_mode(void) {
+    bool on = g.prefs.smart != LS_SMART_OFF;
+    if (on && !g.text_hook) {
+        g.text_hook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_VALUECHANGE, NULL, ls__on_text_event, 0, 0,
+                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        g.focus_hook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, NULL, ls__on_text_event, 0, 0,
+                                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    } else if (!on && g.text_hook) {
+        UnhookWinEvent(g.text_hook);
+        if (g.focus_hook) UnhookWinEvent(g.focus_hook);
+        g.text_hook = g.focus_hook = NULL;
+        KillTimer(g.tray, LS_TIMER_SMART);
+        if (g.fix.smart) ls__fix_dismiss();
+    }
 }
 
 /* ---- visibility ---- */
@@ -330,12 +534,36 @@ static LRESULT CALLBACK ls__overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void ls__tray_command(int cmd) {
+static void ls__tray_command(int cmd, const wchar_t *app) {
     switch (cmd) {
     case LS_CMD_TOGGLE: ls__set_visible(!g.want_visible); break;
     case LS_CMD_STARTUP: ls_startup_set(!ls_startup_enabled()); break;
+    case LS_CMD_SMART_OFF: g.prefs.smart = LS_SMART_OFF; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
+    case LS_CMD_SMART_SUGGEST: g.prefs.smart = LS_SMART_SUGGEST; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
+    case LS_CMD_SMART_AUTO:
+        if (LS_AUTO_GATE_PASSED) { g.prefs.smart = LS_SMART_AUTO; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); }
+        break;
+    case LS_CMD_PAUSE_APP: if (app && app[0]) { ls_prefs_toggle_excluded(&g.prefs, app); ls_prefs_save(&g.prefs); } break;
     case LS_CMD_EXIT: DestroyWindow(g.tray); break;
     }
+}
+
+static void ls__tray_menu(HWND hwnd) {
+    wchar_t app[64] = L"";
+    if (g.last_app_pid) ls_process_exe(g.last_app_pid, app, 64);
+    wchar_t note[96] = L"";
+    if (!g.hotkey_fix || !g.hotkey_undo)
+        swprintf(note, 96, L"%ls in use by another app", !g.hotkey_fix ? L"Ctrl+Alt+Space" : L"Ctrl+Alt+Backspace");
+    ls_tray_state st;
+    memset(&st, 0, sizeof st);
+    st.overlay_visible = g.want_visible;
+    st.startup_enabled = ls_startup_enabled();
+    st.smart_mode = (int)g.prefs.smart;
+    st.auto_available = LS_AUTO_GATE_PASSED != 0;
+    st.app = app;
+    st.app_paused = ls_prefs_is_excluded(&g.prefs, app);
+    st.note = note;
+    ls__tray_command(ls_tray_menu(hwnd, &st), app);
 }
 
 static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -351,7 +579,7 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ls__set_visible(!g.want_visible);
             break;
         case WM_CONTEXTMENU:
-            ls__tray_command(ls_tray_menu(hwnd, g.want_visible, ls_startup_enabled()));
+            ls__tray_menu(hwnd);
             break;
         }
         return 0;
@@ -366,7 +594,21 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ls__render();
         } else if (wp == LS_TIMER_VERIFY) {
             ls__verify_tick();
+        } else if (wp == LS_TIMER_SMART) {
+            ls__smart_tick();
+        } else if (wp == LS_TIMER_NOTICE) {
+            ls__clear_notice();
+        } else if (wp == LS_TIMER_EXPIRE) {
+            if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss();
+            KillTimer(hwnd, LS_TIMER_EXPIRE);
         }
+        return 0;
+    case WM_HOTKEY:
+        if (wp == LS_HOTKEY_FIX) ls__fix_start(LS_LANG_NONE);
+        else if (wp == LS_HOTKEY_UNDO) ls__undo();
+        return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (wp == WTS_SESSION_LOCK) { ls_fix_forget_undo(); if (g.fix.smart) ls__fix_dismiss(); }
         return 0;
     case WM_SETTINGCHANGE:
     case WM_DWMCOLORIZATIONCOLORCHANGED:
@@ -403,6 +645,13 @@ static void CALLBACK ls__on_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwn
                                        DWORD thread, DWORD time) {
     (void)hook; (void)event; (void)hwnd; (void)obj; (void)child; (void)thread; (void)time;
     if (!g.want_visible) return;
+    DWORD pid = 0;
+    HWND fg = GetForegroundWindow();
+    if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid && pid != g.pid) {
+        if (g.last_app_pid && pid != g.last_app_pid && g.fix.smart && g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss();
+        g.last_app_pid = pid;
+    }
     ls__sync(true);
     ls_overlay_raise(&g.ov);
 }
@@ -483,6 +732,13 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     g.fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, ls__on_foreground, 0, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+    ls_prefs_load(&g.prefs);
+    if (g.prefs.smart == LS_SMART_AUTO && !LS_AUTO_GATE_PASSED) g.prefs.smart = LS_SMART_SUGGEST;
+    ls__smart_apply_mode();
+    g.hotkey_fix = RegisterHotKey(g.tray, LS_HOTKEY_FIX, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != 0;
+    g.hotkey_undo = RegisterHotKey(g.tray, LS_HOTKEY_UNDO, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_BACK) != 0;
+    WTSRegisterSessionNotification(g.tray, NOTIFY_FOR_THIS_SESSION);
+
     ls__set_visible(true);
 
     MSG m;
@@ -493,6 +749,16 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
 
     /* Cleanup: every handle, timer, hook and graphics resource. */
     if (g.fg_hook) UnhookWinEvent(g.fg_hook);
+    if (g.text_hook) UnhookWinEvent(g.text_hook);
+    if (g.focus_hook) UnhookWinEvent(g.focus_hook);
+    UnregisterHotKey(g.tray, LS_HOTKEY_FIX);
+    UnregisterHotKey(g.tray, LS_HOTKEY_UNDO);
+    WTSUnRegisterSessionNotification(g.tray);
+    KillTimer(g.tray, LS_TIMER_SMART);
+    KillTimer(g.tray, LS_TIMER_NOTICE);
+    KillTimer(g.tray, LS_TIMER_EXPIRE);
+    ls_fix_forget_undo();
+    SecureZeroMemory(&g.fix, sizeof g.fix);
     KillTimer(g.tray, LS_TIMER_POLL);
     KillTimer(g.tray, LS_TIMER_ANIM);
     KillTimer(g.tray, LS_TIMER_VERIFY);

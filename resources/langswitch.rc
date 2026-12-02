@@ -31,3 +31,6 @@ BEGIN
         VALUE "Translation", 0x0409, 1200
     END
 END
+
+/* The correction engine's word index (tools/build_lexicon.py, see THIRD_PARTY_NOTICES.md). */
+2 RCDATA "../data/lexicon.bin"

@@ -48,8 +48,11 @@ static LRESULT CALLBACK edit_subclass(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     return DefSubclassProc(hwnd, msg, wp, lp);
 }
 
-static int run_target(const wchar_t *title, bool reject) {
-    g_reject = reject;
+static int run_target(const wchar_t *title, const wchar_t *mode) {
+    g_reject = mode && !wcscmp(mode, L"--reject");
+    DWORD estyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL;
+    if (mode && !wcscmp(mode, L"--password")) estyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_PASSWORD | ES_AUTOHSCROLL;
+    if (mode && !wcscmp(mode, L"--readonly")) estyle |= ES_READONLY;
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSEXW wc = { sizeof wc };
     wc.lpfnWndProc = target_proc;
@@ -58,7 +61,7 @@ static int run_target(const wchar_t *title, bool reject) {
     wc.lpszClassName = TARGET_CLASS;
     RegisterClassExW(&wc);
     HWND w = CreateWindowExW(0, TARGET_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 500, 300, NULL, NULL, inst, NULL);
-    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE, 10, 10, 460, 220, w, (HMENU)1, inst, NULL);
+    g_edit = CreateWindowExW(0, L"EDIT", L"", estyle, 10, 10, 460, 220, w, (HMENU)1, inst, NULL);
     SetWindowSubclass(g_edit, edit_subclass, 1, 0);
     ShowWindow(w, SW_SHOW);
     SetForegroundWindow(w);
@@ -96,11 +99,16 @@ static void pump(DWORD ms) {
 
 typedef struct child { PROCESS_INFORMATION pi; HWND hwnd; } child;
 
+static bool start_child_mode(child *c, const wchar_t *title, const wchar_t *mode);
 static bool start_child(child *c, const wchar_t *title, bool reject) {
+    return start_child_mode(c, title, reject ? L"--reject" : NULL);
+}
+
+static bool start_child_mode(child *c, const wchar_t *title, const wchar_t *mode) {
     memset(c, 0, sizeof *c);
     wchar_t exe[MAX_PATH], cmd[MAX_PATH * 2];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
-    swprintf(cmd, MAX_PATH * 2, L"\"%s\" --target \"%s\"%s", exe, title, reject ? L" --reject" : L"");
+    swprintf(cmd, MAX_PATH * 2, L"\"%s\" --target \"%s\" %s", exe, title, mode ? mode : L"");
     STARTUPINFOW si = { sizeof si };
     if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &c->pi)) return false;
     CloseHandle(c->pi.hThread);           /* only the process handle is kept */
@@ -323,10 +331,14 @@ TEST(per_application_layouts_follow_foreground) {
     child a, b;
     CHECK(start_child(&a, L"LangSwitch target B1", false));
     CHECK(start_child(&b, L"LangSwitch target B2", false));
+    pump(300);                         /* let B's own activation finish before taking the foreground */
     if (!make_foreground(a.hwnd)) { NOT_RUN("per_application_layouts_follow_foreground", "no interactive foreground"); stop_child(&a); stop_child(&b); return; }
     ls_kb_request(a.hwnd, g_de);
-    wait_layout(a.pi.dwThreadId, g_de, 1000, NULL);
-    CHECK(ls_kb_query().hkl == g_de);
+    CHECK(wait_layout(a.pi.dwThreadId, g_de, 1000, NULL));
+    make_foreground(a.hwnd);
+    ls_kb_target ta0 = ls_kb_query();
+    CHECK(ta0.top == a.hwnd);
+    CHECK(ta0.hkl == g_de);
     if (make_foreground(b.hwnd)) {
         ls_kb_request(b.hwnd, g_fa);
         wait_layout(b.pi.dwThreadId, g_fa, 1000, NULL);
@@ -677,13 +689,261 @@ TEST(real_app_lifecycle_and_measurements) {
     stop_child(&c);
 }
 
+
+/* ======================================================================
+ * Correction (Phase 02 / 03) on a native edit control in another process
+ * ====================================================================== */
+
+static const wchar_t *g_lexicon;
+
+static HWND edit_of(child *c) { return GetDlgItem(c->hwnd, 1); }
+
+static void edit_set(child *c, const wchar_t *text, int s, int e) {
+    SendMessageW(edit_of(c), WM_SETTEXT, 0, (LPARAM)text);
+    SendMessageW(edit_of(c), EM_SETSEL, (WPARAM)s, (LPARAM)e);
+    SendMessageW(edit_of(c), EM_EMPTYUNDOBUFFER, 0, 0);
+}
+
+static int edit_get(child *c, wchar_t *buf, int cap) {
+    return (int)SendMessageW(edit_of(c), WM_GETTEXT, (WPARAM)cap, (LPARAM)buf);
+}
+
+static ls_layout_list g_list;
+static ls_fix g_fx;
+
+static bool fix_ready(child *c, const wchar_t *name) {
+    if (!start_child(c, name, false)) return false;
+    pump(200);
+    if (!make_foreground(c->hwnd)) return false;
+    ls_kb_enumerate(&g_list);
+    return true;
+}
+
+TEST(manual_correction_single_word_and_layout) {
+    child c;
+    if (!fix_ready(&c, L"LangSwitch fix 1")) { NOT_RUN("manual_correction_single_word_and_layout", "no interactive foreground"); stop_child(&c); return; }
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"before sghl after", 7, 11);
+    double t0 = now_ms();
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    double t_engine = now_ms() - t0;
+    CHECK(g_fx.state == LS_FIX_READY);
+    CHECK(g_fx.ed.kind == LS_EDITOR_WIN32_EDIT && g_fx.ed.editable && !g_fx.ed.password);
+    t0 = now_ms();
+    ls_replace_status st = ls_fix_apply(&g_fx);
+    double t_replace = now_ms() - t0;
+    CHECK(st == LS_REPLACE_OK);
+    wchar_t buf[256];
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"before \u0633\u0644\u0627\u0645 after") == 0);       /* only the selection changed */
+    printf("    selection read + engine %.1f ms, verified replacement %.1f ms\n", t_engine, t_replace);
+    CHECK(t_replace < 200);
+    /* the transaction never applies twice */
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_FAILED);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"before \u0633\u0644\u0627\u0645 after") == 0);
+    /* the layout switch is its own, verified outcome */
+    CHECK(ls_kb_request(c.hwnd, g_fx.target_hkl) == LS_SWITCH_SENT);
+    CHECK(wait_layout(c.pi.dwThreadId, g_fa, 1000, NULL));
+    CHECK(GetForegroundWindow() == c.hwnd);
+    /* Instant Undo restores the text */
+    HKL back = NULL;
+    const char *why = "";
+    CHECK(ls_fix_undo(&back, &why));
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"before sghl after") == 0);
+    CHECK(back == g_en || back == NULL);
+    CHECK(!ls_fix_undo(&back, &why));                   /* one step only */
+    stop_child(&c);
+}
+
+TEST(manual_correction_multiline_and_mixed) {
+    child c;
+    if (!fix_ready(&c, L"LangSwitch fix 2")) { NOT_RUN("manual_correction_multiline_and_mixed", "no interactive foreground"); stop_child(&c); return; }
+    const wchar_t *text = L"keep this\r\nsghl lk\r\nnhvl thvsd ld k,dsl API\r\nand this";
+    int s = 11, e = 11 + 7 + 2 + 23;          /* from "sghl" to the end of "API" */
+    edit_set(&c, text, s, e);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_READY);
+    CHECK(g_fx.sel.len == e - s);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_OK);
+    wchar_t buf[512];
+    edit_get(&c, buf, 512);
+    CHECK(wcscmp(buf, L"keep this\r\n\u0633\u0644\u0627\u0645 \u0645\u0646\r\n\u062F\u0627\u0631\u0645 \u0641\u0627\u0631\u0633\u06CC \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u0645 API\r\nand this") == 0);
+    /* the reverse direction on the same control */
+    edit_set(&c, L"x \u0627\u062B\u0645\u0645\u062E \u0635\u062E\u0642\u0645\u06CC y", 2, 13);
+    ls_fix_manual(&g_fx, LS_LANG_EN, &g_list, g_fa);
+    CHECK(g_fx.state == LS_FIX_READY);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_OK);
+    edit_get(&c, buf, 512);
+    CHECK(wcscmp(buf, L"x hello world y") == 0);
+    stop_child(&c);
+}
+
+TEST(manual_correction_refuses_unsafe_states) {
+    child c;
+    if (!fix_ready(&c, L"LangSwitch fix 3")) { NOT_RUN("manual_correction_refuses_unsafe_states", "no interactive foreground"); stop_child(&c); return; }
+    wchar_t buf[256];
+    /* empty selection */
+    edit_set(&c, L"sghl", 4, 4);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_NOTHING);
+    /* nothing to convert */
+    edit_set(&c, L"hello world", 0, 11);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_NOTHING);
+    /* the selection changes before the replacement */
+    edit_set(&c, L"sghl lk", 0, 4);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_READY);
+    SendMessageW(edit_of(&c), EM_SETSEL, 0, 7);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_TARGET_CHANGED);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"sghl lk") == 0);
+    /* the text changes (same selection range) */
+    edit_set(&c, L"sghl lk", 0, 4);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    edit_set(&c, L"abcd lk", 0, 4);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_TARGET_CHANGED);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"abcd lk") == 0);
+    /* focus moves to another application */
+    edit_set(&c, L"sghl lk", 0, 7);
+    ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+    child other;
+    CHECK(start_child(&other, L"LangSwitch fix 3b", false));
+    pump(200);
+    make_foreground(other.hwnd);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_TARGET_CHANGED);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"sghl lk") == 0);
+    wchar_t ob[64];
+    CHECK(edit_get(&other, ob, 64) == 0);                /* nothing pasted elsewhere */
+    stop_child(&other);
+    stop_child(&c);
+
+    /* password and read-only controls: declined before any text is read */
+    child p;
+    if (start_child_mode(&p, L"LangSwitch fix pw", L"--password")) {
+        pump(200);
+        make_foreground(p.hwnd);
+        SendMessageW(GetDlgItem(p.hwnd, 1), WM_SETTEXT, 0, (LPARAM)L"sghl");
+        SendMessageW(GetDlgItem(p.hwnd, 1), EM_SETSEL, 0, 4);
+        ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+        CHECK(g_fx.state == LS_FIX_DECLINED && g_fx.ed.password);
+        CHECK(g_fx.sel.len == 0 && g_fx.olen == 0);       /* nothing read */
+        ls_prefs pr;
+        memset(&pr, 0, sizeof pr);
+        pr.smart = LS_SMART_SUGGEST;
+        ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+        CHECK(g_fx.state == LS_FIX_DECLINED);
+    }
+    stop_child(&p);
+    child r;
+    if (start_child_mode(&r, L"LangSwitch fix ro", L"--readonly")) {
+        pump(200);
+        make_foreground(r.hwnd);
+        SendMessageW(GetDlgItem(r.hwnd, 1), WM_SETTEXT, 0, (LPARAM)L"sghl");
+        SendMessageW(GetDlgItem(r.hwnd, 1), EM_SETSEL, 0, 4);
+        ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+        CHECK(g_fx.state == LS_FIX_DECLINED && g_fx.ed.readonly);
+        wchar_t rb[16];
+        GetWindowTextW(GetDlgItem(r.hwnd, 1), rb, 16);
+        CHECK(wcscmp(rb, L"sghl") == 0);
+    }
+    stop_child(&r);
+}
+
+TEST(smart_suggestion_on_native_edit) {
+    child c;
+    if (!fix_ready(&c, L"LangSwitch smart 1")) { NOT_RUN("smart_suggestion_on_native_edit", "no interactive foreground"); stop_child(&c); return; }
+    ls_prefs pr;
+    memset(&pr, 0, sizeof pr);
+    /* off: nothing observed */
+    edit_set(&c, L"sghl lk nhvl thvsd ld k,dsl ", 28, 28);
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_DECLINED && g_fx.olen == 0);
+    pr.smart = LS_SMART_SUGGEST;
+    double t0 = now_ms();
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    printf("    smart evaluation (read caret line + engine) %.1f ms\n", now_ms() - t0);
+    CHECK(g_fx.state == LS_FIX_PREVIEW);
+    CHECK(g_fx.span_start == 0 && g_fx.olen == 27);      /* one aggregated span */
+    CHECK(wcscmp(g_fx.corrected, L"\u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 \u0641\u0627\u0631\u0633\u06CC \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u0645") == 0);
+    /* suggestion mode never touches the text by itself */
+    wchar_t buf[256];
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"sghl lk nhvl thvsd ld k,dsl ") == 0);
+    /* accepted: one replacement, caret back after the space */
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_OK);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"\u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 \u0641\u0627\u0631\u0633\u06CC \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u0645 ") == 0);
+    DWORD a = 0, b = 0;
+    SendMessageW(edit_of(&c), EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    CHECK(a == b && a == (DWORD)wcslen(buf));
+    /* stale: the text changed after the suggestion was built */
+    edit_set(&c, L"hello sghl lk ", 14, 14);
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_PREVIEW);
+    edit_set(&c, L"hello sghl xx ", 14, 14);
+    CHECK(ls_fix_apply(&g_fx) == LS_REPLACE_TARGET_CHANGED);
+    edit_get(&c, buf, 256);
+    CHECK(wcscmp(buf, L"hello sghl xx ") == 0);
+    /* mid-word: no suggestion while a word is being typed */
+    edit_set(&c, L"sghl lk nhvl", 12, 12);
+    SendMessageW(edit_of(&c), WM_SETTEXT, 0, (LPARAM)L"sghl lk nhvlx");
+    SendMessageW(edit_of(&c), EM_SETSEL, 12, 12);
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    CHECK(g_fx.state != LS_FIX_PREVIEW);
+    /* correct text: nothing */
+    edit_set(&c, L"hello world, this is fine ", 26, 26);
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    CHECK(g_fx.state != LS_FIX_PREVIEW);
+    /* paused for this application: nothing */
+    wchar_t exe[64];
+    ls_process_exe(c.pi.dwProcessId, exe, 64);
+    ls_prefs_toggle_excluded(&pr, exe);
+    edit_set(&c, L"sghl lk ", 8, 8);
+    ls_fix_smart(&g_fx, &pr, &g_list, g_en);
+    CHECK(g_fx.state == LS_FIX_DECLINED);
+    stop_child(&c);
+}
+
+static int g_value_events;
+static HWND g_watch;
+static void CALLBACK watch_proc(HWINEVENTHOOK h, DWORD ev, HWND hwnd, LONG obj, LONG ch, DWORD th, DWORD t) {
+    (void)h; (void)obj; (void)ch; (void)th; (void)t;
+    if (hwnd == g_watch && (ev == EVENT_OBJECT_VALUECHANGE || (ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_CARET))) g_value_events++;
+}
+
+TEST(edit_typing_produces_win_events) {
+    child c;
+    if (!fix_ready(&c, L"LangSwitch events")) { NOT_RUN("edit_typing_produces_win_events", "no interactive foreground"); stop_child(&c); return; }
+    g_watch = edit_of(&c);
+    g_value_events = 0;
+    HWINEVENTHOOK hk = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_VALUECHANGE, NULL, watch_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    INPUT in[2];
+    memset(in, 0, sizeof in);
+    in[0].type = in[1].type = INPUT_KEYBOARD;
+    in[0].ki.wScan = in[1].ki.wScan = 's';
+    in[0].ki.dwFlags = KEYEVENTF_UNICODE; in[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof in[0]);
+    pump(300);
+    UnhookWinEvent(hk);
+    printf("    %d text/caret events for one typed character\n", g_value_events);
+    CHECK(g_value_events > 0);
+    stop_child(&c);
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 3 && wcscmp(argv[1], L"--target") == 0)
-        return run_target(argv[2], argc >= 4 && wcscmp(argv[3], L"--reject") == 0);
+        return run_target(argv[2], argc >= 4 ? argv[3] : NULL);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     static char out[MAX_PATH];
     for (int i = 1; i < argc; i++) {
         if (wcsstr(argv[i], L".exe")) g_app = argv[i];
+        else if (wcsstr(argv[i], L".bin")) g_lexicon = argv[i];
         else { WideCharToMultiByte(CP_UTF8, 0, argv[i], -1, out, MAX_PATH, NULL, NULL); g_out = out; }
     }
 
@@ -705,6 +965,18 @@ int wmain(int argc, wchar_t **argv) {
     RUN(overlay_window_does_not_take_focus);
     RUN(startup_registration_roundtrip);
     RUN(tray_icon_add_and_remove);
+    if (g_lexicon) {
+        FILE *lf = _wfopen(g_lexicon, L"rb");
+        static char *lex;
+        long ln = 0;
+        if (lf) { fseek(lf, 0, SEEK_END); ln = ftell(lf); fseek(lf, 0, SEEK_SET); lex = malloc((size_t)ln); if (lex) fread(lex, 1, (size_t)ln, lf); fclose(lf); }
+        if (!lex || !ls_lex_init(lex, (size_t)ln)) printf("lexicon not loaded\n");
+    }
+    RUN(manual_correction_single_word_and_layout);
+    RUN(manual_correction_multiline_and_mixed);
+    RUN(manual_correction_refuses_unsafe_states);
+    RUN(smart_suggestion_on_native_edit);
+    RUN(edit_typing_produces_win_events);
     RUN(real_app_lifecycle_and_measurements);
     printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");
     g_not_run++;
