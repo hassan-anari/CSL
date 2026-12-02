@@ -4,8 +4,9 @@
  * A WS_POPUP window with WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
  * WS_EX_TOPMOST. CUI's software renderer draws premultiplied BGRA into a DIB
  * section and UpdateLayeredWindow composites it with per-pixel alpha, so the
- * rounded corners are truly transparent (and click-through: Windows does not
- * hit test pixels with zero alpha) and the desktop shows through the capsule.
+ * rounded corners are truly transparent and the desktop shows through the
+ * capsule. A rounded window region matching the capsule keeps the corners
+ * from taking the mouse.
  * The overall idle/hover opacity is the BLENDFUNCTION's SourceConstantAlpha,
  * so a fade never moves or resizes the window.
  *
@@ -79,6 +80,12 @@ bool ls_overlay_resize_bitmap(ls_overlay *o, int w, int h) {
     o->bits = bits;
     o->w = w;
     o->h = h;
+    /* The capsule's own shape as the window region: the transparent corners
+     * then never take the mouse, for every way Windows hit tests (zero-alpha
+     * pixels alone are not enough for WindowFromPoint). The system owns the
+     * region after SetWindowRgn. */
+    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h);
+    if (rgn && !SetWindowRgn(o->hwnd, rgn, FALSE)) DeleteObject(rgn);
     return true;
 }
 

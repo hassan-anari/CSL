@@ -124,12 +124,13 @@ static void stop_child(child *c) {
 static bool make_foreground(HWND w) {
     for (int i = 0; i < 20; i++) {
         if (GetForegroundWindow() == w) return true;
-        /* A synthetic Alt press lets this process move the foreground (documented
-         * SetForegroundWindow rule: the last input event came from this process). */
+        /* A synthetic key press lets this process move the foreground (documented
+         * SetForegroundWindow rule: the last input event came from this process).
+         * F24 rather than Alt: a lone Alt would put the target in menu mode. */
         INPUT in[2];
         memset(in, 0, sizeof in);
-        in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_MENU;
-        in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_MENU; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_F24;
+        in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_F24; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
         SendInput(2, in, sizeof in[0]);
         SetForegroundWindow(w);
         pump(50);
@@ -302,8 +303,9 @@ TEST(switch_foreground_app_and_keep_typing) {
     CHECK(ms < 200);
     CHECK(GetForegroundWindow() == c.hwnd);
     /* The user keeps typing without clicking: 'A' becomes a Persian letter. */
+    pump(100);
     type_key('A');
-    pump(150);
+    pump(300);
     wchar_t text[16] = L"";
     GetWindowTextW(GetDlgItem(c.hwnd, 1), text, 16);
     printf("    typed text: U+%04X\n", (unsigned)text[0]);

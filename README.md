@@ -82,8 +82,8 @@ foreground and its caret; focus is never "restored" afterwards because it never 
 
 **Rendering.** CUI's software renderer draws premultiplied BGRA into a DIB section and
 `UpdateLayeredWindow(ULW_ALPHA)` composites it. Pixels outside the capsule have alpha 0, so the
-corners are truly transparent and clicks there go to the window underneath (Windows does not hit
-test zero-alpha pixels of a layered window). The idle/hover opacity (40% to 100%, about 150 ms)
+corners are truly transparent, and a rounded window region (`SetWindowRgn`) of the capsule's shape
+sends clicks there to the window underneath. The idle/hover opacity (40% to 100%, about 150 ms)
 is the blend function's constant alpha, so fading never resizes or moves the window.
 
 **Keyboard layouts (`src/keyboard.c`).**
