@@ -1174,6 +1174,9 @@ static void continuation_in(const wchar_t *mode, const char *name, HWND ov) {
         g_not_run++; stop_child(&c); return;
     }
     pump(200);
+    if (WaitForSingleObject(c.pi.hProcess, 0) == WAIT_OBJECT_0) {
+        printf("    %-14s NOT RUN (the control class could not be created here)\n", name); g_not_run++; stop_child(&c); return;
+    }
     if (!make_foreground(c.hwnd)) { printf("    %-14s NOT RUN (no foreground)\n", name); g_not_run++; stop_child(&c); return; }
     wchar_t buf[512];
     int s, e;

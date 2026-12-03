@@ -88,7 +88,40 @@ bool ls_editor_same_target(const ls_editor *a) {
 
 /* Reads the text of lines [l0, l1] with their real line breaks into buf.
  * *base receives the character index of line l0's start. */
+static bool ls__is_rich(HWND w) {
+    wchar_t cls[64];
+    bool rich = false;
+    return GetClassNameW(w, cls, 64) > 0 && ls__class_kind(cls, &rich) == LS_EDITOR_WIN32_EDIT && rich;
+}
+
+/* RichEdit: EM_GETLINE does not come back across processes, so the text is
+ * read with WM_GETTEXT (bounded; longer documents are refused) and its CR LF
+ * pairs are folded to RichEdit's own CR, which is how its character
+ * positions count a paragraph break. */
+static int ls__read_lines_rich(HWND w, int l0, int l1, wchar_t *buf, int cap, int *base) {
+    DWORD_PTR total, idx0, idx1, len1;
+    if (!ls__send(w, WM_GETTEXTLENGTH, 0, 0, &total) || total + 2 > LS_EDIT_MAX) return -1;
+    if (!ls__send(w, EM_LINEINDEX, (WPARAM)l0, 0, &idx0) || (LONG_PTR)idx0 < 0) return -1;
+    if (!ls__send(w, EM_LINEINDEX, (WPARAM)l1, 0, &idx1) || (LONG_PTR)idx1 < 0) return -1;
+    if (!ls__send(w, EM_LINELENGTH, (WPARAM)idx1, 0, &len1)) return -1;
+    static wchar_t all[LS_EDIT_MAX + 2];
+    DWORD_PTR got;
+    if (!ls__send(w, WM_GETTEXT, (WPARAM)(total + 1), (LPARAM)all, &got) || got > total) return -1;
+    int n = 0;
+    for (DWORD_PTR i = 0; i < got; i++) {
+        if (all[i] == L'\r' && i + 1 < got && all[i + 1] == L'\n') continue;   /* CR LF counts as one */
+        all[n++] = all[i] == L'\n' ? L'\r' : all[i];
+    }
+    int from = (int)idx0, to = (int)(idx1 + len1);
+    if (from > n || to > n || to < from || to - from + 1 > cap) return -1;
+    memcpy(buf, all + from, (size_t)(to - from) * sizeof(wchar_t));
+    buf[to - from] = 0;
+    *base = from;
+    return to - from;
+}
+
 static int ls__read_lines(HWND w, int l0, int l1, wchar_t *buf, int cap, int *base) {
+    if (ls__is_rich(w)) return ls__read_lines_rich(w, l0, l1, buf, cap, base);
     int o = 0;
     DWORD_PTR idx0;
     if (!ls__send(w, EM_LINEINDEX, (WPARAM)l0, 0, &idx0) || (LONG_PTR)idx0 < 0) return -1;
