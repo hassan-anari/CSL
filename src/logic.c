@@ -144,7 +144,7 @@ static const uint8_t *ls__table(const uint8_t *d, size_t n, const char *tag, uin
 }
 
 static int ls__upem(const uint8_t *d, size_t n) {
-    uint32_t l;
+    uint32_t l = 0;
     const uint8_t *head = ls__table(d, n, "head", &l);
     if (!head || l < 20) return 0;
     return (int)(head[18] << 8 | head[19]);
@@ -152,7 +152,7 @@ static int ls__upem(const uint8_t *d, size_t n) {
 
 float ls_font_cap_ratio(const void *data, size_t n) {
     const uint8_t *d = data;
-    uint32_t l;
+    uint32_t l = 0;
     int upem = d ? ls__upem(d, n) : 0;
     const uint8_t *os2 = upem ? ls__table(d, n, "OS/2", &l) : NULL;
     if (!os2 || l < 90 || ls__be16s(os2) < 2) return 0.0f;     /* sCapHeight: version 2+, offset 88 */
@@ -161,7 +161,7 @@ float ls_font_cap_ratio(const void *data, size_t n) {
 
 float ls_font_ascent_ratio(const void *data, size_t n) {
     const uint8_t *d = data;
-    uint32_t l;
+    uint32_t l = 0;
     int upem = d ? ls__upem(d, n) : 0;
     const uint8_t *hhea = upem ? ls__table(d, n, "hhea", &l) : NULL;
     if (!hhea || l < 8) return 0.0f;
