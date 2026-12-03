@@ -157,6 +157,16 @@ bool ls_overlay_set_region(ls_overlay *o, int x, int y, int w, int h, int radius
      * only its lower corners fall inside. */
     HRGN rgn = CreateRoundRectRgn(x, y - 2 * radius - 2, x + w + 1, y + h + 1, 2 * radius, 2 * radius);
     if (!rgn) return false;
+    /* Clip to the island's own rectangle: the part above the window is never
+     * visible, and keeping it would make the region's bounds (GetWindowRgnBox,
+     * accessibility and test tools) report a shape that starts above the screen. */
+    HRGN clip = CreateRectRgn(x, y, x + w, y + h);
+    if (!clip || CombineRgn(rgn, rgn, clip, RGN_AND) == ERROR) {
+        if (clip) DeleteObject(clip);
+        DeleteObject(rgn);
+        return false;
+    }
+    DeleteObject(clip);
     if (!SetWindowRgn(o->hwnd, rgn, FALSE)) { DeleteObject(rgn); return false; }   /* the system owns it on success */
     o->rgn_valid = true;
     o->rgn_x = x; o->rgn_y = y; o->rgn_w = w; o->rgn_h = h; o->rgn_r = radius;

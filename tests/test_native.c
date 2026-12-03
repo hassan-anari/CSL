@@ -32,6 +32,8 @@ static LRESULT CALLBACK target_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_LBUTTONDOWN: g_down++; SetCapture(hwnd); return 0;
     case WM_LBUTTONUP: g_up++; ReleaseCapture(); return 0;
+    case WM_NCLBUTTONDOWN: g_down++; break;    /* any press that reaches this window counts */
+    case WM_NCLBUTTONUP: g_up++; break;
     case WM_MOUSEMOVE: if (wp & MK_LBUTTON) g_drag_moves++; return 0;
     case WM_APP: return g_down;
     case WM_APP + 1: return g_up;
@@ -74,7 +76,8 @@ static int run_target(const wchar_t *title, const wchar_t *mode) {
         RECT wa;
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
         int ww = 900, x = (wa.left + wa.right - ww) / 2;
-        w = CreateWindowExW(0, TARGET_CLASS, title, WS_POPUP | WS_VISIBLE | WS_BORDER, x, wa.top, ww, 300, NULL, NULL, inst, NULL);
+        /* no border: the strip under the island is client area, like a browser's tab strip */
+        w = CreateWindowExW(0, TARGET_CLASS, title, WS_POPUP | WS_VISIBLE, x, wa.top, ww, 300, NULL, NULL, inst, NULL);
         estyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE;
         g_edit = CreateWindowExW(0, L"EDIT", L"", estyle, 20, 160, ww - 40, 120, w, (HMENU)1, inst, NULL);
         SetWindowSubclass(g_edit, edit_subclass, 1, 0);
@@ -946,9 +949,16 @@ static bool wait_text(child *c, const wchar_t *want, double timeout, double *ms)
     return false;
 }
 
+/* The island as Windows hit tests it: the window region's bounds, in screen
+ * coordinates. The region must lie inside the window (it is what is visible). */
 static bool island_box(HWND ov, RECT *screen) {
     RECT wr, box;
     if (!GetWindowRect(ov, &wr) || GetWindowRgnBox(ov, &box) == ERROR) return false;
+    if (box.left < 0 || box.top < 0 || box.right > wr.right - wr.left || box.bottom > wr.bottom - wr.top) {
+        printf("    region (%ld,%ld)-(%ld,%ld) is not inside the %ldx%ld window\n", box.left, box.top, box.right, box.bottom,
+               wr.right - wr.left, wr.bottom - wr.top);
+        return false;
+    }
     screen->left = wr.left + box.left; screen->right = wr.left + box.right;
     screen->top = wr.top + box.top; screen->bottom = wr.top + box.bottom;
     return true;
@@ -1168,7 +1178,20 @@ TEST(island_click_through_and_intentional_activation) {
     pump(800);
     CHECK(island_box(ov, &box));
     int cx = (box.left + box.right) / 2, cy = box.top + (box.bottom - box.top) / 2;
-    printf("    idle island %ldx%ld px at (%ld,%ld)\n", box.right - box.left, box.bottom - box.top, box.left, box.top);
+    RECT ur;
+    GetWindowRect(c.hwnd, &ur);
+    printf("    overlay window (%ld,%ld) %ldx%ld at %.0f%%; idle island %ldx%ld px at (%ld,%ld); app window (%ld,%ld)-(%ld,%ld)\n",
+           wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top, s * 100, box.right - box.left, box.bottom - box.top,
+           box.left, box.top, ur.left, ur.top, ur.right, ur.bottom);
+    CHECK(box.top == wr.top);                                    /* hangs from the top edge */
+    CHECK(cx >= ur.left && cx < ur.right && cy >= ur.top && cy < ur.bottom);   /* the app really lies under it */
+    mouse_move_abs(cx, cy);
+    pump(30);
+    POINT cur;
+    GetCursorPos(&cur);
+    CHECK(cur.x == cx && cur.y == cy);                           /* real input lands where intended */
+    mouse_move_abs(wr.left - 200, 700);
+    pump(300);
     CHECK(abs((int)(box.right - box.left) - ls_dip_to_px(68, s)) <= 2);
     CHECK(abs((int)(box.bottom - box.top) - ls_dip_to_px(26, s)) <= 1);
     CHECK(!overlay_takes_input(ov));
@@ -1238,7 +1261,12 @@ TEST(island_click_through_and_intentional_activation) {
     pump(400);
     CHECK(island_box(ov, &box));
     printf("    open island %ldx%ld px\n", box.right - box.left, box.bottom - box.top);
-    CHECK(abs((int)(box.right - box.left) - ls_dip_to_px(208, s)) <= 3);
+    ls_layout_list ll;
+    ls_kb_enumerate(&ll);
+    /* every enabled layout plus the settings button (labels fit the 77 DIP minimum) */
+    float open_w = LS_PADDING_DIP * 2 + (float)ll.count * (LS_SEGMENT_MIN_DIP + LS_GAP_DIP) + LS_ACTION_DIP;
+    printf("    %d layouts: expected open width %.0f DIP\n", ll.count, open_w);
+    CHECK(abs((int)(box.right - box.left) - ls_dip_to_px(open_w, s)) <= 3);
     CHECK(abs((int)(box.bottom - box.top) - ls_dip_to_px(46, s)) <= 1);
     CHECK(WindowFromPoint(mid) == ov);
     CHECK(GetForegroundWindow() == c.hwnd);
