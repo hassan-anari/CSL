@@ -104,6 +104,7 @@ typedef struct ls_overlay {
     HWND tooltip;
     bool rgn_valid;           /* window region cache */
     int rgn_x, rgn_y, rgn_w, rgn_h, rgn_r;
+    bool click_through, click_through_known;
 } ls_overlay;
 
 #define LS_OVERLAY_CLASS L"LangSwitch.Overlay"
@@ -118,6 +119,8 @@ bool ls_overlay_resize_bitmap(ls_overlay *o, int w, int h);
 /* Pushes the bitmap to the screen at (x, y) with an overall opacity. */
 bool ls_overlay_present(ls_overlay *o, int x, int y, BYTE alpha);
 void ls_overlay_show(ls_overlay *o, bool show);
+/* WS_EX_TRANSPARENT on (idle: input passes to the window underneath) or off. */
+void ls_overlay_set_click_through(ls_overlay *o, bool through);
 /* Keeps the window above other topmost windows, without activating it. */
 void ls_overlay_raise(ls_overlay *o);
 

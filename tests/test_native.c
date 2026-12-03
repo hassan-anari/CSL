@@ -26,9 +26,17 @@
 
 static bool g_reject;
 static HWND g_edit;
+static LONG g_down, g_up, g_drag_moves;     /* --under: input that reached this window */
 
 static LRESULT CALLBACK target_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_LBUTTONDOWN: g_down++; SetCapture(hwnd); return 0;
+    case WM_LBUTTONUP: g_up++; ReleaseCapture(); return 0;
+    case WM_MOUSEMOVE: if (wp & MK_LBUTTON) g_drag_moves++; return 0;
+    case WM_APP: return g_down;
+    case WM_APP + 1: return g_up;
+    case WM_APP + 2: return g_drag_moves;
+    case WM_APP + 3: g_down = g_up = g_drag_moves = 0; return 0;
     case WM_INPUTLANGCHANGEREQUEST:
         if (g_reject) return 0;                  /* refuses every request */
         break;
@@ -60,7 +68,24 @@ static int run_target(const wchar_t *title, const wchar_t *mode) {
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = TARGET_CLASS;
     RegisterClassExW(&wc);
-    HWND w = CreateWindowExW(0, TARGET_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 500, 300, NULL, NULL, inst, NULL);
+    HWND w;
+    if (mode && !wcscmp(mode, L"--under")) {
+        /* an application window whose clickable top edge lies under the island (like browser tabs) */
+        RECT wa;
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        int ww = 900, x = (wa.left + wa.right - ww) / 2;
+        w = CreateWindowExW(0, TARGET_CLASS, title, WS_POPUP | WS_VISIBLE | WS_BORDER, x, wa.top, ww, 300, NULL, NULL, inst, NULL);
+        estyle = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE;
+        g_edit = CreateWindowExW(0, L"EDIT", L"", estyle, 20, 160, ww - 40, 120, w, (HMENU)1, inst, NULL);
+        SetWindowSubclass(g_edit, edit_subclass, 1, 0);
+        ShowWindow(w, SW_SHOW);
+        SetForegroundWindow(w);
+        SetFocus(g_edit);
+        MSG m;
+        while (GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
+        return 0;
+    }
+    w = CreateWindowExW(0, TARGET_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 500, 300, NULL, NULL, inst, NULL);
     const wchar_t *cls = L"EDIT";
     if (mode && (!wcscmp(mode, L"--richedit") || !wcscmp(mode, L"--d2d"))) {
         LoadLibraryW(L"msftedit.dll");
@@ -430,9 +455,15 @@ TEST(overlay_window_does_not_take_focus) {
     CHECK((ex & WS_EX_TOPMOST) != 0);
     CHECK((ex & WS_EX_LAYERED) != 0);
     CHECK((ex & WS_EX_APPWINDOW) == 0);
-    CHECK((ex & WS_EX_TRANSPARENT) == 0);
+    CHECK((ex & WS_EX_TRANSPARENT) != 0);           /* created click-through (idle) */
     CHECK(GetWindow(o.hwnd, GW_OWNER) == NULL);
     CHECK(GetForegroundWindow() == c.hwnd);        /* showing it took nothing */
+    {
+        POINT in0 = { 300 + o.w / 2, 120 + 12 };
+        CHECK(WindowFromPoint(in0) != o.hwnd);      /* idle: not hit tested at all */
+    }
+    ls_overlay_set_click_through(&o, false);       /* opened on purpose: takes input in its region */
+    CHECK((GetWindowLongPtrW(o.hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0);
 
     /* Inside the collapsed island the overlay is hit; the transparent rest of
      * the window (left of the island, its rounded corner) is not. */
@@ -568,82 +599,21 @@ TEST(real_app_lifecycle_and_measurements) {
 #define SHOT(name) save_screen(name, r.left - 24, r.top, w + 48, h + 16)
     SetCursorPos(mi.rcWork.left + 5, mi.rcWork.bottom - 5);
     pump(1500);
-    SHOT("app-collapsed-en");
-    /* collapsed: only the island's middle is part of the window region */
-    POINT left_edge = { r.left + 2, r.top + 4 };
-    CHECK(WindowFromPoint(left_edge) != ov);
+    SHOT("app-idle-en");
+    /* idle: click-through, so the island is not even hit tested */
     POINT top_mid = { (r.left + r.right) / 2, r.top + 6 };
-    CHECK(WindowFromPoint(top_mid) == ov);
-
+    CHECK(WindowFromPoint(top_mid) != ov);
+    CHECK((GetWindowLongPtrW(ov, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0);
     if (GetForegroundWindow() == c.hwnd) {
-        ls_layout_list l;
-        ls_kb_enumerate(&l);
-        float scale = (float)h / LS_HEIGHT_DIP;
-        float seg = ((float)w / scale - 2 * LS_PADDING_DIP - (float)(l.count - 1) * LS_GAP_DIP) / (float)l.count;
-        POINT samples[LS_MAX_LAYOUTS];
-        memset(samples, 0, sizeof samples);
-        for (int i = 0; i < l.count && i < LS_MAX_LAYOUTS; i++) {
-            samples[i].x = r.left + (LONG)((LS_PADDING_DIP + (float)i * (seg + LS_GAP_DIP) + 5) * scale);
-            samples[i].y = r.top + h / 2;
-        }
-        int fa = ls_kb_index_of(&l, g_fa);
-        int last = l.count > LS_MAX_LAYOUTS ? LS_MAX_LAYOUTS - 1 : l.count - 1;
-        if (fa >= 0 && last >= 0) {
-            /* external change while collapsed: the island shows FA */
-            ls_kb_request(c.hwnd, g_fa);
-            wait_layout(c.pi.dwThreadId, g_fa, 1000, NULL);
-            pump(600);
-            SHOT("app-collapsed-fa");
-            ls_kb_request(c.hwnd, g_en);
-            wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
-            pump(400);
-
-            /* hover expands; the window region grows with it */
-            SetCursorPos(top_mid.x, top_mid.y);
-            pump(700);
-            CHECK(WindowFromPoint(samples[0]) == ov);
-            CHECK(GetForegroundWindow() == c.hwnd);
-            SHOT("app-expanded-en");
-
-            /* synchronization latency, expanded: time until FA's pixels change */
-            SetCursorPos(samples[last].x + (LONG)(seg * scale * 0.5f), samples[0].y);
-            pump(300);
-            COLORREF base = screen_px(samples[fa].x, samples[fa].y);
-            ls_kb_request(c.hwnd, g_fa);      /* external change: not through LangSwitch */
-            double s0 = now_ms(), seen = -1;
-            while (now_ms() - s0 < 1500) {
-                if (color_dist(screen_px(samples[fa].x, samples[fa].y), base) > 24) { seen = now_ms() - s0; break; }
-                Sleep(2);
-            }
-            if (seen >= 0) printf("    external change visible on the island after %.0f ms\n", seen);
-            else printf("    external change: no pixel change seen within 1500 ms\n");
-            CHECK(seen >= 0 && seen < 250);
-            pump(600);
-            SHOT("app-expanded-fa");
-
-            /* clicking the first segment switches the app, which keeps focus */
-            HKL first = l.items[0].hkl;
-            click_at(samples[0].x + 4, samples[0].y);
-            double ms = 0;
-            bool switched = wait_layout(c.pi.dwThreadId, first, 1500, &ms);
-            CHECK(switched);
-            printf("    click on segment 0 switched the target in %.0f ms (from mouse up, incl. input delivery)\n", ms);
-            CHECK(GetForegroundWindow() == c.hwnd);
-            pump(400);
-            SHOT("app-after-click");
-
-            /* leaving collapses it again; the region shrinks back */
-            SetCursorPos(mi.rcWork.left + 5, mi.rcWork.bottom - 5);
-            double l0 = now_ms(), closed = -1;
-            while (now_ms() - l0 < 2000) {
-                if (WindowFromPoint(samples[0]) != ov) { closed = now_ms() - l0; break; }
-                Sleep(5);
-            }
-            printf("    region collapsed %.0f ms after the pointer left\n", closed);
-            CHECK(closed >= 150 && closed < 1000);
-        }
-    } else {
-        NOT_RUN("sync latency / click switching on the real app", "no interactive foreground");
+        /* external change while idle: the island shows FA and stays idle */
+        ls_kb_request(c.hwnd, g_fa);
+        wait_layout(c.pi.dwThreadId, g_fa, 1000, NULL);
+        pump(600);
+        SHOT("app-idle-fa");
+        CHECK(WindowFromPoint(top_mid) != ov);
+        ls_kb_request(c.hwnd, g_en);
+        wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+        pump(400);
     }
 #undef SHOT
 
@@ -670,7 +640,7 @@ TEST(real_app_lifecycle_and_measurements) {
     printf("    working set: %.2f MB (peak %.2f MB), private: %.2f MB\n", pmc.WorkingSetSize / 1048576.0,
            pmc.PeakWorkingSetSize / 1048576.0, pmc.PrivateUsage / 1048576.0);
     CHECK(pct_total < 0.1);
-    CHECK(pmc.WorkingSetSize < 15u * 1024 * 1024);
+    CHECK(pmc.WorkingSetSize < 20u * 1024 * 1024);
     DWORD handles = 0;
     GetProcessHandleCount(pi.hProcess, &handles);
     printf("    handles: %lu, GDI objects: %lu, USER objects: %lu\n", handles,
@@ -1044,7 +1014,7 @@ TEST(real_app_correction) {
     CHECK(!wcscmp(buf, L"sghl lk nhvl thvsd ld k,dsl "));     /* suggestion mode: untouched */
     RECT box;
     if (island_box(ov, &box) && box.bottom - box.top > 60) {
-        click_at(box.right - 12 - 30, box.bottom - 10 - 14);       /* Apply */
+        click_at(box.right - 34, box.bottom - 26);                  /* Apply (96 DPI on the runner) */
         CHECK(wait_text(&c, L"\u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 \u0641\u0627\u0631\u0633\u06CC \u0645\u06CC\u200C\u0646\u0648\u06CC\u0633\u0645 ", 2000, &ms));
         printf("    suggestion applied %.0f ms after the click\n", ms);
         CHECK(wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL));
@@ -1064,7 +1034,7 @@ TEST(real_app_correction) {
     GetWindowRect(ov, &r); w = r.right - r.left;
     SHOT2("app-suggestion-mixed");
     if (island_box(ov, &box) && box.bottom - box.top > 60) {
-        click_at(box.right - 12 - 68 - 6 - 40, box.bottom - 10 - 14);   /* Dismiss */
+        click_at(box.right - 137, box.bottom - 26);                 /* Dismiss */
         pump(400);
     }
     edit_get(&c, buf, 512);
@@ -1092,8 +1062,8 @@ TEST(real_app_correction) {
                 wchar_t nb[128] = L"";
                 double t0 = now_ms();
                 while (now_ms() - t0 < 2000) { SendMessageW(ed, WM_GETTEXT, 128, (LPARAM)nb); if (wcscmp(nb, L"Notepad: sghl lk nhvl")) break; pump(10); }
-                printf("    Notepad (%s): %s\n", ed ? "edit found" : "-", !wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645") ? "corrected" : "not corrected");
-                CHECK(!wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645"));
+                printf("    Notepad (%s): %s\n", ed ? "edit found" : "-", !wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 ") ? "corrected" : "not corrected");
+                CHECK(!wcscmp(nb, L"Notepad: \u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645 "));   /* one separator at the end */
                 pump(300);
                 GetWindowRect(ov, &r); w = r.right - r.left;
                 SHOT2("app-notepad-corrected");
@@ -1139,6 +1109,215 @@ TEST(real_app_correction) {
 restore:
     if (had) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
+}
+
+
+/* ======================================================================
+ * Intentional activation and click-through (Phase 04), with real input
+ * ====================================================================== */
+
+static void mouse_move_abs(int x, int y) {
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    INPUT in;
+    memset(&in, 0, sizeof in);
+    in.type = INPUT_MOUSE;
+    in.mi.dx = (LONG)(((double)(x - vx) + 0.5) * 65535.0 / (double)(vw - 1));
+    in.mi.dy = (LONG)(((double)(y - vy) + 0.5) * 65535.0 / (double)(vh - 1));
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    SendInput(1, &in, sizeof in);
+}
+
+static void mouse_button(bool down) {
+    INPUT in;
+    memset(&in, 0, sizeof in);
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    SendInput(1, &in, sizeof in);
+}
+
+static LONG under_count(child *c, UINT which) { return (LONG)SendMessageW(c->hwnd, WM_APP + which, 0, 0); }
+
+static bool overlay_takes_input(HWND ov) { return (GetWindowLongPtrW(ov, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0; }
+
+static double cpu_ms_of(HANDLE p) {
+    FILETIME a, b, k, u;
+    GetProcessTimes(p, &a, &b, &k, &u);
+    return ((double)(((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime))) / 10000.0;
+}
+
+TEST(island_click_through_and_intentional_activation) {
+    if (!g_app) { NOT_RUN("island_click_through_and_intentional_activation", "LangSwitch.exe path not given"); return; }
+    child c;
+    if (!start_child_mode(&c, L"LangSwitch under", L"--under")) { CHECK(!"underlying window did not start"); return; }
+    pump(200);
+    if (!make_foreground(c.hwnd)) { NOT_RUN("island_click_through_and_intentional_activation", "no interactive foreground"); stop_child(&c); return; }
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!launch_app(&pi)) { CHECK(!"LangSwitch.exe did not start"); stop_child(&c); return; }
+    HWND ov = NULL;
+    for (int i = 0; i < 300 && !(ov && IsWindowVisible(ov)); i++) { ov = find_overlay_of(pi.dwProcessId); pump(10); }
+    CHECK(ov != NULL);
+    make_foreground(c.hwnd);
+    RECT wr, box;
+    GetWindowRect(ov, &wr);
+    float s = (float)GetDpiForWindow(ov) / 96.0f;
+    mouse_move_abs(wr.left - 200, 700);
+    pump(800);
+    CHECK(island_box(ov, &box));
+    int cx = (box.left + box.right) / 2, cy = box.top + (box.bottom - box.top) / 2;
+    printf("    idle island %ldx%ld px at (%ld,%ld)\n", box.right - box.left, box.bottom - box.top, box.left, box.top);
+    CHECK(abs((int)(box.right - box.left) - ls_dip_to_px(68, s)) <= 2);
+    CHECK(abs((int)(box.bottom - box.top) - ls_dip_to_px(26, s)) <= 1);
+    CHECK(!overlay_takes_input(ov));
+    POINT mid = { cx, cy };
+    CHECK(WindowFromPoint(mid) == c.hwnd);                       /* the app underneath is hit */
+#define SHOT3(name) save_screen(name, wr.left - 24, wr.top, wr.right - wr.left + 48, 150)
+
+    /* 1. a quick click through the idle island reaches the app, exactly once */
+    SendMessageW(c.hwnd, WM_APP + 3, 0, 0);
+    click_at(cx, cy);
+    pump(150);
+    printf("    quick click through the idle island: app got %ld down, %ld up\n", under_count(&c, 0), under_count(&c, 1));
+    CHECK(under_count(&c, 0) == 1 && under_count(&c, 1) == 1);
+    CHECK(!overlay_takes_input(ov));
+    CHECK(GetForegroundWindow() == c.hwnd);
+    mouse_move_abs(wr.left - 200, 700);
+    pump(300);
+
+    /* 2. a drag across the island stays the app's; the island never activates */
+    SendMessageW(c.hwnd, WM_APP + 3, 0, 0);
+    mouse_move_abs(cx - 60, cy);
+    pump(30);
+    mouse_button(true);
+    bool took = false;
+    for (int i = 0; i <= 30; i++) {
+        mouse_move_abs(cx - 60 + i * 4, cy);
+        pump(30);
+        took |= overlay_takes_input(ov);
+    }
+    pump(600);                                                    /* held over the island, longer than the dwell */
+    took |= overlay_takes_input(ov);
+    mouse_button(false);
+    pump(700);
+    took |= overlay_takes_input(ov);
+    printf("    drag across the island: app got %ld down, %ld drag moves, %ld up; island took input: %s\n",
+           under_count(&c, 0), under_count(&c, 2), under_count(&c, 1), took ? "yes" : "no");
+    CHECK(under_count(&c, 0) == 1 && under_count(&c, 1) == 1 && under_count(&c, 2) > 10);
+    CHECK(!took);
+    mouse_move_abs(wr.left - 200, 700);
+    pump(300);
+
+    /* 3. a click during the dwell cancels the activation */
+    SendMessageW(c.hwnd, WM_APP + 3, 0, 0);
+    mouse_move_abs(cx, cy);
+    pump(200);
+    click_at(cx, cy);
+    pump(900);
+    CHECK(under_count(&c, 0) == 1);
+    CHECK(!overlay_takes_input(ov));
+    mouse_move_abs(wr.left - 200, 700);
+    pump(300);
+
+    /* 4. rapid entry and exit never activates */
+    for (int i = 0; i < 10; i++) {
+        mouse_move_abs(cx, cy); pump(60);
+        mouse_move_abs(cx, cy + 200); pump(60);
+    }
+    pump(300);
+    CHECK(!overlay_takes_input(ov));
+
+    /* 5. a deliberate dwell opens it; it then takes its own clicks */
+    mouse_move_abs(cx, cy);
+    double t0 = now_ms(), opened = -1;
+    while (now_ms() - t0 < 2000) { if (overlay_takes_input(ov)) { opened = now_ms() - t0; break; } Sleep(5); }
+    printf("    deliberate dwell: island takes input after %.0f ms\n", opened);
+    CHECK(opened >= 400 && opened < 800);
+    pump(400);
+    CHECK(island_box(ov, &box));
+    printf("    open island %ldx%ld px\n", box.right - box.left, box.bottom - box.top);
+    CHECK(abs((int)(box.right - box.left) - ls_dip_to_px(208, s)) <= 3);
+    CHECK(abs((int)(box.bottom - box.top) - ls_dip_to_px(46, s)) <= 1);
+    CHECK(WindowFromPoint(mid) == ov);
+    CHECK(GetForegroundWindow() == c.hwnd);
+    SHOT3("app-expanded-en");
+    /* the settings button at the end of the row */
+    int set_x = box.right - ls_dip_to_px(7 + 16, s), seg_y = box.top + ls_dip_to_px(23, s);
+    mouse_move_abs(set_x, seg_y);
+    pump(250);
+    SHOT3("app-settings-icon");
+
+    /* 6. clicking FA switches the app (exactly one click: CSL's), focus stays */
+    SendMessageW(c.hwnd, WM_APP + 3, 0, 0);
+    ls_layout_list l;
+    ls_kb_enumerate(&l);
+    int fa = ls_kb_index_of(&l, g_fa);
+    if (fa >= 0) {
+        int seg_x = box.left + ls_dip_to_px(7 + 77 * (float)fa + 4 * (float)fa + 38, s);
+        click_at(seg_x, seg_y);
+        double ms = 0;
+        CHECK(wait_layout(c.pi.dwThreadId, g_fa, 1500, &ms));
+        printf("    click on FA switched the app in %.0f ms; app got %ld clicks\n", ms, under_count(&c, 0));
+        CHECK(under_count(&c, 0) == 0);
+        CHECK(GetForegroundWindow() == c.hwnd);
+        GUITHREADINFO gi = { sizeof gi };
+        GetGUIThreadInfo(c.pi.dwThreadId, &gi);
+        CHECK(gi.hwndFocus == GetDlgItem(c.hwnd, 1));
+        pump(400);
+        SHOT3("app-expanded-fa");
+        /* external change while open: shown within the poll */
+        COLORREF base = screen_px(seg_x, seg_y);
+        ls_kb_request(c.hwnd, g_en);
+        double e0 = now_ms(), seen = -1;
+        while (now_ms() - e0 < 1500) { if (color_dist(screen_px(seg_x, seg_y), base) > 24) { seen = now_ms() - e0; break; } Sleep(2); }
+        printf("    external change visible on the open island after %.0f ms\n", seen);
+        CHECK(seen >= 0 && seen < 250);
+    }
+
+    /* 7. leaving: input released at once, then it collapses */
+    mouse_move_abs(cx, cy + 300);
+    double l0 = now_ms(), released = -1, collapsed = -1;
+    while (now_ms() - l0 < 2000) {
+        if (released < 0 && !overlay_takes_input(ov)) released = now_ms() - l0;
+        if (island_box(ov, &box) && box.right - box.left <= ls_dip_to_px(70, s)) { collapsed = now_ms() - l0; break; }
+        Sleep(3);
+    }
+    printf("    after leaving: click-through again after %.0f ms, collapsed after %.0f ms\n", released, collapsed);
+    CHECK(released >= 0 && released < 120);
+    CHECK(collapsed >= 250 && collapsed < 900);
+    CHECK(WindowFromPoint(mid) == c.hwnd);
+
+    /* 8. pointer observation cost: far away, and resting just beside the island */
+    pump(500);
+    double c0 = cpu_ms_of(pi.hProcess), w0 = now_ms();
+    Sleep(10000);
+    double far_ms = cpu_ms_of(pi.hProcess) - c0, far_wall = now_ms() - w0;
+    mouse_move_abs(box.right + ls_dip_to_px(20, s), box.top + ls_dip_to_px(10, s));
+    pump(300);
+    c0 = cpu_ms_of(pi.hProcess); w0 = now_ms();
+    Sleep(10000);
+    double near_ms = cpu_ms_of(pi.hProcess) - c0, near_wall = now_ms() - w0;
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    double far_pct = far_ms / far_wall * 100.0 / si.dwNumberOfProcessors, near_pct = near_ms / near_wall * 100.0 / si.dwNumberOfProcessors;
+    printf("    pointer observation: far %.1f ms CPU / 10 s = %.4f%%; resting beside the island %.1f ms CPU / 10 s = %.4f%% of total CPU\n",
+           far_ms, far_pct, near_ms, near_pct);
+    CHECK(far_pct < 0.1 && near_pct < 0.1);
+    CHECK(!overlay_takes_input(ov));
+#undef SHOT3
+
+    HWND tray = NULL;
+    while ((tray = FindWindowExW(NULL, tray, L"LangSwitch.Tray", NULL)) != NULL) {
+        DWORD p = 0;
+        GetWindowThreadProcessId(tray, &p);
+        if (p == pi.dwProcessId) break;
+    }
+    if (tray) PostMessageW(tray, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    stop_child(&c);
 }
 
 /* Types ASCII letters and spaces as real key presses, through the target's active layout. */
@@ -1277,7 +1456,7 @@ static void continuation_in(const wchar_t *mode, const char *name, HWND ov) {
     RECT box;
     bool t3 = false;
     if (ov && island_box(ov, &box) && box.bottom - box.top > 60) {
-        click_at(box.right - 12 - 30, box.bottom - 10 - 14);       /* Apply */
+        click_at(box.right - 34, box.bottom - 26);                  /* Apply */
         wait_text(&c, L"\u0633\u0644\u0627\u0645 \u0645\u0646 ", 2000, NULL);
         wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL);
         pump(150);
@@ -1367,6 +1546,7 @@ int wmain(int argc, wchar_t **argv) {
     RUN(smart_suggestion_on_native_edit);
     RUN(edit_typing_produces_win_events);
     RUN(real_app_lifecycle_and_measurements);
+    RUN(island_click_through_and_intentional_activation);
     RUN(real_app_correction);
     RUN(typing_continues_after_correction);
     printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");

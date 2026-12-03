@@ -33,9 +33,10 @@ bool ls_overlay_create(ls_overlay *o, HINSTANCE inst, WNDPROC proc, void *user) 
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
     wc.lpszClassName = LS_OVERLAY_CLASS;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-    o->hwnd = CreateWindowExW(LS_OVERLAY_EXSTYLE, LS_OVERLAY_CLASS, L"LangSwitch", WS_POPUP,
+    o->hwnd = CreateWindowExW(LS_OVERLAY_EXSTYLE | WS_EX_TRANSPARENT, LS_OVERLAY_CLASS, L"LangSwitch", WS_POPUP,
                               0, 0, 1, 1, NULL, NULL, inst, user);
     if (!o->hwnd) return false;
+    o->click_through = o->click_through_known = true;
     HDC screen = GetDC(NULL);
     o->mem_dc = CreateCompatibleDC(screen);
     ReleaseDC(NULL, screen);
@@ -45,6 +46,18 @@ bool ls_overlay_create(ls_overlay *o, HINSTANCE inst, WNDPROC proc, void *user) 
                                  WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, CW_USEDEFAULT, CW_USEDEFAULT,
                                  CW_USEDEFAULT, CW_USEDEFAULT, o->hwnd, NULL, inst, NULL);
     return true;
+}
+
+/* Idle: WS_EX_TRANSPARENT, so every click and drag over the island goes to the
+ * window underneath, natively and exactly once (nothing is intercepted or
+ * replayed). Open: the window takes input, within its region only. */
+void ls_overlay_set_click_through(ls_overlay *o, bool through) {
+    if (!o->hwnd || (o->click_through_known && o->click_through == through)) return;
+    LONG_PTR ex = GetWindowLongPtrW(o->hwnd, GWL_EXSTYLE);
+    LONG_PTR want = through ? (ex | WS_EX_TRANSPARENT) : (ex & ~(LONG_PTR)WS_EX_TRANSPARENT);
+    if (want != ex) SetWindowLongPtrW(o->hwnd, GWL_EXSTYLE, want);
+    o->click_through = through;
+    o->click_through_known = true;
 }
 
 void ls_overlay_destroy(ls_overlay *o) {

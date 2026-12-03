@@ -1,7 +1,7 @@
 # Third-party notices
 
-LangSwitch.exe statically links the following third-party code. No other
-third-party code, font or icon is distributed.
+LangSwitch.exe statically links the following third-party code and embeds the fonts,
+icons and data listed below. No other third-party code, font or icon is distributed.
 
 ## CUI
 
@@ -162,11 +162,56 @@ whose notices are in the SCOWL distribution's Copyright file.
 
 - data/eval/*.tsv: Tatoeba sentences (https://tatoeba.org), CC BY 2.0 FR; each row keeps its
   sentence id (https://tatoeba.org/sentences/show/<id>).
-- tests/fonts/Vazirmatn-Medium.ttf: Vazirmatn, SIL Open Font License 1.1 (tests/fonts/OFL.txt).
 
 ## Fonts and icons
 
-- **Segoe UI** is not distributed. LangSwitch loads it at run time from the Windows fonts
-  folder (`%WINDIR%\Fonts\seguisb.ttf`) under the user's Windows license.
+### Vazirmatn (embedded)
+
+- Source: https://github.com/rastikerdar/vazirmatn, release v33.003
+  (`vazirmatn-v33.003.zip`, sha256 `0a9afd41967e6f57096a56a181a23f81a2b999b62f1f2a4e4b26736580854fdb`)
+- Files embedded unmodified as resources: `fonts/ttf/Vazirmatn-Regular.ttf`, `-Medium.ttf`,
+  `-SemiBold.ttf`, `-Bold.ttf` (copies in `resources/`).
+- Copyright 2015 The Vazirmatn Project Authors. Licensed under the SIL Open Font License,
+  Version 1.1; the full license is in `resources/LICENSE-Vazirmatn.txt` and is reproduced in
+  the portable package.
+
+### Hugeicons Stroke Rounded (embedded subset)
+
+- Source: the official free package `@hugeicons/core-free-icons` 4.4.0
+  (https://registry.npmjs.org/@hugeicons/core-free-icons/-/core-free-icons-4.4.0.tgz,
+  sha256 `c69dae55981a6316bcfe90037dc54dab008367d032344930d1f021a3c691c3d1`), the free
+  Stroke Rounded set. No Pro icons are used.
+- Only the 25 icons CSL uses are taken (list and roles in `tools/build_icons.py`). Their SVG
+  geometry (24 x 24 grid, stroke 1.5, round caps and joins) is stroked to outlines and written
+  to `resources/hugeicons-csl.ttf` by `tools/build_icons.py`; the geometry is not changed.
+- License: MIT, Copyright (c) 2025 Hugeicons (`resources/LICENSE-Hugeicons.txt`):
+
+```
+MIT License
+
+Copyright (c) 2025 Hugeicons
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Other
+
+- No system font is used; CSL does not need any font installed.
 - The application icon (`resources/langswitch.ico`) was drawn for this project and is covered
   by the LangSwitch MIT license.

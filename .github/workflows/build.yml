@@ -62,7 +62,7 @@ jobs:
         run: |
           $pkg = "dist/LangSwitch-Windows-x64"
           New-Item -ItemType Directory -Force $pkg | Out-Null
-          Copy-Item build/Release/LangSwitch.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md $pkg
+          Copy-Item build/Release/LangSwitch.exe, README.md, LICENSE, THIRD_PARTY_NOTICES.md, resources/LICENSE-Vazirmatn.txt, resources/LICENSE-Hugeicons.txt $pkg
           Push-Location $pkg
           $h = (Get-FileHash -Algorithm SHA256 LangSwitch.exe).Hash.ToLower()
           "$h  LangSwitch.exe" | Out-File -Encoding ascii SHA256SUMS.txt

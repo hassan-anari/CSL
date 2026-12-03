@@ -208,7 +208,9 @@ typedef enum { LS_SEP_NONE, LS_SEP_ADD, LS_SEP_REUSE } ls_sep;
 static ls_sep ls__separator(const ls_fix *f, int span_end) {
     if (!g_trailing_space || f->clen <= 0) return LS_SEP_NONE;
     wchar_t last = f->corrected[f->clen - 1];
-    if (ls__is_space(last) || ls__is_punct(last) || last == L'\r' || last == L'\n') return LS_SEP_NONE;
+    if (ls__is_space(last) || ls__is_punct(last)) return LS_SEP_NONE;
+    for (int i = 0; i < f->clen; i++)                       /* a multi-line selection is an edit, not typing */
+        if (f->corrected[i] == L'\r' || f->corrected[i] == L'\n') return LS_SEP_NONE;
     wchar_t next[3] = { 0, 0, 0 };
     if (!ls_editor_read_at(&f->ed, span_end, 1, next)) next[0] = 0;          /* past the end: end of text */
     else if (!ls_editor_read_at(&f->ed, span_end, 2, next)) next[1] = 0;

@@ -39,11 +39,22 @@
 #define LS_TIMER_NOTICE    5          /* result surface: back to the switcher */
 #define LS_TIMER_EXPIRE    6          /* a suggestion nobody acted on */
 #define LS_TIMER_SETTLE    7          /* after a correction: the caret is checked once more */
+#define LS_TIMER_POINTER   8          /* bounded pointer polling for intentional activation */
+#define LS_POINTER_NEAR_MS 30         /* pointer near the island, or the island not idle */
+#define LS_POINTER_FAR_MS  120        /* pointer far away: position only, no rendering */
+#define LS_POINTER_NEAR_DIP 48.0f
 #define LS_SMART_PAUSE_MS  700
-#define LS_RESULT_MS       1600
+#define LS_RESULT_MS       ((UINT)(LS_FEEDBACK_SECONDS * 1000))
 #define LS_SUGGEST_EXPIRE_MS 12000
 #define LS_HOTKEY_FIX      1          /* Ctrl+Alt+Space: correct the selection */
 #define LS_HOTKEY_UNDO     2          /* Ctrl+Alt+Backspace: undo the last correction */
+#define LS_HOTKEY_ISLAND   3          /* Ctrl+Alt+I: open the island (Keyboard Shortcut Only, or any time) */
+#define LS_HOTKEY_ACCEPT   4          /* Ctrl+Alt+Enter: apply the suggestion (registered only while one is shown) */
+#define LS_HOTKEY_DISMISS  5          /* Ctrl+Alt+Escape: dismiss it (likewise) */
+
+/* Embedded resources (resources/langswitch.rc) */
+#define LS_RES_FONT_FIRST  10         /* Vazirmatn Regular, Medium, SemiBold, Bold: 10..13 */
+#define LS_RES_ICONS       14         /* Hugeicons subset */
 
 /* Automatic smart correction stays locked until the independent accuracy
  * evaluation (docs/accuracy-report.md) meets its acceptance targets. */
@@ -71,6 +82,17 @@ static struct {
     cui_ctx *ui;
     cui_sw_renderer *sw;
     cui_font font;
+    cui_font fonts[LS_TYPE_COUNT];
+    float cap_ratio;
+    ls_interaction_config interaction;
+    bool interactive;           /* the overlay takes input (else WS_EX_TRANSPARENT) */
+    bool open_request;          /* activation shortcut pressed */
+    bool hotkey_island, hotkey_accept, hotkey_dismiss;
+    UINT pointer_ms;            /* current polling interval */
+    bool ptr_in_idle, ptr_in_island, ptr_buttons, ptr_alt, ptr_near;
+    ls_rectf last_idle, last_island;
+    float last_idle_r, last_island_r;
+    ls_island_state last_state;
 
     ls_layout_list layouts;
     int active;                 /* index into layouts, from Windows; -1 unknown */
@@ -122,6 +144,25 @@ static void ls__update_monitor(HWND foreground) {
     g.dpi = dpi;
 }
 
+/* The pointer in canvas DIP, read now (GetCursorPos / GetAsyncKeyState):
+ * used only to decide intentional activation, never stored. */
+static ls_pointer ls__pointer(void) {
+    ls_pointer p;
+    memset(&p, 0, sizeof p);
+    p.valid = true;
+    POINT pt;
+    float s = ls__scale();
+    if (GetCursorPos(&pt) && g.ov.visible) {
+        p.x = (float)(pt.x - g.ov.x) / s;
+        p.y = (float)(pt.y - g.ov.y) / s;
+    } else {
+        p.x = p.y = -1e6f;
+    }
+    p.buttons = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000;
+    p.alt = g.interaction.method == LS_ACTIVATE_ALT && (GetAsyncKeyState(VK_MENU) & 0x8000);
+    return p;
+}
+
 static ls_view ls__view(void) {
     ls_view v;
     memset(&v, 0, sizeof v);
@@ -129,12 +170,21 @@ static ls_view ls__view(void) {
     for (int i = 0; i < v.count; i++) v.labels[i] = g.layouts.items[i].label;
     v.active = g.active;
     v.font = g.font;
+    memcpy(v.fonts, g.fonts, sizeof g.fonts);
+    v.cap_ratio = g.cap_ratio;
+    v.scale = 1.0f;
+    v.show_settings = true;
+    v.interaction_set = true;
+    v.interaction = g.interaction;
+    v.pointer = ls__pointer();
+    v.open_request = g.open_request;
     v.palette = g.palette;
     v.notice = g.notice;
     return v;
 }
 
 static void ls__request_switch(int index);
+static void ls__open_settings(void);
 static void ls__fix_from_segment(int index);
 static void ls__fix_apply_pending(void);
 static void ls__fix_dismiss(void);
@@ -176,6 +226,14 @@ static void ls__render(void) {
     cui_begin_frame(g.ui, dt);
     ls_frame_result res = ls_ui_frame(g.ui, &v, &g.island, g.want_visible);
     cui_end_frame(g.ui);
+    g.open_request = false;
+    g.last_idle = res.idle; g.last_idle_r = res.idle_radius;
+    g.last_island = res.island; g.last_island_r = res.island_radius;
+    g.last_state = res.state;
+    g.ptr_in_idle = ls_in_island_shape(res.idle, res.idle_radius, v.pointer.x, v.pointer.y);
+    g.ptr_in_island = ls_in_island_shape(res.island, res.island_radius, v.pointer.x, v.pointer.y);
+    g.ptr_buttons = v.pointer.buttons;
+    g.ptr_alt = v.pointer.alt;
 
     const cui_draw_data *dd = cui_get_draw_data(g.ui);
     if (ls_overlay_resize_bitmap(&g.ov, dd->width_px, dd->height_px)) {
@@ -188,6 +246,9 @@ static void ls__render(void) {
         ls_place(g.work, g.ov.w, scale, &x, &y);
         ls_overlay_present(&g.ov, x, y, 255);
         if (!g.ov.visible) ls_overlay_show(&g.ov, true);
+        /* the region and pixels are in place: now the input ownership follows */
+        ls_overlay_set_click_through(&g.ov, !res.interactive);
+        g.interactive = res.interactive;
     }
     if (g.tooltips_dirty) {
         bool amb[LS_MAX_LAYOUTS];
@@ -205,6 +266,31 @@ static void ls__render(void) {
     if (res.right_clicked >= 0) ls__fix_from_segment(res.right_clicked);
     if (res.apply) ls__fix_apply_pending();
     if (res.dismiss) ls__fix_dismiss();
+    if (res.settings) ls__open_settings();
+}
+
+/* Bounded pointer polling: it only decides when a frame is needed for
+ * activation (pointer entering / leaving the island, a button or Alt
+ * changing near it). Far from the island it polls slowly and renders
+ * nothing; nothing about the pointer is kept or reported. */
+static void ls__pointer_tick(void) {
+    if (!g.want_visible || !g.ov.visible) return;
+    ls_pointer p = ls__pointer();
+    bool in_idle = ls_in_island_shape(g.last_idle, g.last_idle_r, p.x, p.y);
+    bool in_island = ls_in_island_shape(g.last_island, g.last_island_r, p.x, p.y);
+    float m = LS_POINTER_NEAR_DIP;
+    ls_rectf zone = { g.last_island.x - m, -m, g.last_island.w + 2 * m, g.last_island.h + 2 * m };
+    bool is_near = p.x >= zone.x && p.x < zone.x + zone.w && p.y >= zone.y && p.y < zone.y + zone.h;
+    bool changed = in_idle != g.ptr_in_idle || in_island != g.ptr_in_island ||
+                   (is_near && (p.buttons != g.ptr_buttons || p.alt != g.ptr_alt));
+    if (changed && !g.anim_timer) ls__render();
+    UINT want = (is_near || g.last_state != LS_ISLAND_IDLE) ? LS_POINTER_NEAR_MS : LS_POINTER_FAR_MS;
+    if (want != g.pointer_ms) { g.pointer_ms = want; SetTimer(g.tray, LS_TIMER_POINTER, want, NULL); }
+    g.ptr_near = is_near;
+}
+
+/* The settings button (Phase 05 opens the settings window here). */
+static void ls__open_settings(void) {
 }
 
 /* Re-reads the layout list; returns true when it changed. */
@@ -304,18 +390,36 @@ static void ls__verify_tick(void) {
 
 static const char *ls__lang_label(ls_lang l) { return l == LS_LANG_FA ? "FA" : l == LS_LANG_EN ? "EN" : "?"; }
 
-static void ls__show_result(const char *msg, bool ok) {
+static void ls__suggest_keys(bool on) {
+    /* Ctrl+Alt+Enter / Ctrl+Alt+Escape exist only while a suggestion is shown,
+     * so they never take those combinations from other applications otherwise */
+    if (on && !g.hotkey_accept) {
+        g.hotkey_accept = RegisterHotKey(g.tray, LS_HOTKEY_ACCEPT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RETURN) != 0;
+        g.hotkey_dismiss = RegisterHotKey(g.tray, LS_HOTKEY_DISMISS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE) != 0;
+    } else if (!on && g.hotkey_accept) {
+        UnregisterHotKey(g.tray, LS_HOTKEY_ACCEPT);
+        if (g.hotkey_dismiss) UnregisterHotKey(g.tray, LS_HOTKEY_DISMISS);
+        g.hotkey_accept = g.hotkey_dismiss = false;
+    }
+}
+
+static void ls__show_feedback(const char *msg, bool ok, ls_feedback_icon icon) {
+    ls__suggest_keys(false);
     snprintf(g.notice_msg, sizeof g.notice_msg, "%s", msg);
     memset(&g.notice, 0, sizeof g.notice);
     g.notice.kind = LS_NOTICE_RESULT;
     g.notice.message = g.notice_msg;
     g.notice.success = ok;
+    g.notice.icon = icon;
     KillTimer(g.tray, LS_TIMER_EXPIRE);
     SetTimer(g.tray, LS_TIMER_NOTICE, LS_RESULT_MS, NULL);
     ls__render();
 }
 
+static void ls__show_result(const char *msg, bool ok) { ls__show_feedback(msg, ok, ok ? LS_FEEDBACK_CHECK : LS_FEEDBACK_WARNING); }
+
 static void ls__clear_notice(void) {
+    ls__suggest_keys(false);
     if (g.notice.kind == LS_NOTICE_NONE) return;
     memset(&g.notice, 0, sizeof g.notice);
     KillTimer(g.tray, LS_TIMER_NOTICE);
@@ -333,6 +437,7 @@ static void ls__show_suggestion(void) {
     g.notice.cut = g.fix.preview_cut;
     KillTimer(g.tray, LS_TIMER_NOTICE);
     SetTimer(g.tray, LS_TIMER_EXPIRE, LS_SUGGEST_EXPIRE_MS, NULL);   /* re-armed while it is updated */
+    ls__suggest_keys(true);
     ls__render();
 }
 
@@ -341,7 +446,7 @@ static void ls__fix_result_layout(bool switched) {
     ls_fix_settle_caret(&g.fix);                      /* the layout change must not leave a selection */
     SetTimer(g.tray, LS_TIMER_SETTLE, 150, NULL);
     char msg[64];
-    if (switched) snprintf(msg, sizeof msg, "Corrected \xC2\xB7 %s", ls__lang_label(g.fix.to));
+    if (switched) snprintf(msg, sizeof msg, "Corrected to %s", ls__lang_label(g.fix.to));
     else snprintf(msg, sizeof msg, "Text corrected; layout not switched");
     ls__show_result(msg, switched);
 }
@@ -405,7 +510,7 @@ static void ls__undo(void) {
         int idx = ls_kb_index_of(&g.layouts, back);
         if (idx >= 0) ls__request_switch(idx);
     }
-    ls__show_result(reason, ok);
+    ls__show_feedback(reason, ok, ok ? LS_FEEDBACK_UNDO : LS_FEEDBACK_WARNING);
 }
 
 static bool ls__dismissed(uint32_t fp) {
@@ -477,13 +582,19 @@ static void ls__set_visible(bool visible) {
         ls__update_monitor(GetForegroundWindow());
         g.last_frame.QuadPart = 0;
         SetTimer(g.tray, LS_TIMER_POLL, LS_POLL_MS, NULL);
+        g.pointer_ms = LS_POINTER_FAR_MS;
+        SetTimer(g.tray, LS_TIMER_POINTER, g.pointer_ms, NULL);
         ls__sync(false);
         ls__render();
     } else {
         KillTimer(g.tray, LS_TIMER_POLL);
         KillTimer(g.tray, LS_TIMER_ANIM);
+        KillTimer(g.tray, LS_TIMER_POINTER);
+        g.pointer_ms = 0;
         g.anim_timer = false;
         ls_island_init(&g.island);
+        ls_overlay_set_click_through(&g.ov, true);
+        g.interactive = false;
         ls_overlay_show(&g.ov, false);
     }
 }
@@ -602,6 +713,8 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ls__smart_tick();
         } else if (wp == LS_TIMER_NOTICE) {
             ls__clear_notice();
+        } else if (wp == LS_TIMER_POINTER) {
+            ls__pointer_tick();
         } else if (wp == LS_TIMER_SETTLE) {
             KillTimer(hwnd, LS_TIMER_SETTLE);
             ls_fix_settle_caret(&g.fix);
@@ -613,6 +726,9 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_HOTKEY:
         if (wp == LS_HOTKEY_FIX) ls__fix_start(LS_LANG_NONE);
         else if (wp == LS_HOTKEY_UNDO) ls__undo();
+        else if (wp == LS_HOTKEY_ISLAND) { if (g.want_visible) { g.open_request = true; ls__render(); } }
+        else if (wp == LS_HOTKEY_ACCEPT) { if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_apply_pending(); }
+        else if (wp == LS_HOTKEY_DISMISS) { if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss(); }
         return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) { ls_fix_forget_undo(); if (g.fix.smart) ls__fix_dismiss(); }
@@ -665,20 +781,34 @@ static void CALLBACK ls__on_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwn
 
 /* ---- startup ---- */
 
-static cui_font ls__load_font(void) {
-    static const wchar_t *files[] = { L"seguisb.ttf", L"segoeui.ttf", L"arial.ttf" };
-    wchar_t dir[MAX_PATH];
-    UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH - 32) return -1;
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        wchar_t wpath[MAX_PATH];
-        char path[MAX_PATH * 3];
-        swprintf(wpath, MAX_PATH, L"%s\\Fonts\\%s", dir, files[i]);
-        if (!WideCharToMultiByte(CP_UTF8, 0, wpath, -1, path, (int)sizeof path, NULL, NULL)) continue;
-        cui_font f = cui_font_load_file(g.ui, path);
-        if (f >= 0) return f;
+/* Embedded fonts (RCDATA): Vazirmatn by role and the Hugeicons subset. The
+ * data lives in the executable's image, so CUI keeps no copy. */
+static const void *ls__resource(int id, DWORD *size) {
+    HRSRC r = FindResourceW(g.inst, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+    HGLOBAL h = r ? LoadResource(g.inst, r) : NULL;
+    *size = r ? SizeofResource(g.inst, r) : 0;
+    return h ? LockResource(h) : NULL;
+}
+
+static bool ls__load_fonts(void) {
+    for (int i = 0; i < LS_TYPE_COUNT; i++) {
+        DWORD n = 0;
+        const void *d = ls__resource(LS_RES_FONT_FIRST + i, &n);
+        if (!d || !n) return false;
+        g.fonts[i] = cui_font_load_memory(g.ui, d, n, false);
+        if (g.fonts[i] < 0) return false;
+        if (i == LS_TYPE_LABEL) g.cap_ratio = ls_font_cap_ratio(d, n);
     }
-    return -1;
+    DWORD n = 0;
+    const void *d = ls__resource(LS_RES_ICONS, &n);
+    cui_font icons = d ? cui_font_load_memory(g.ui, d, n, false) : -1;
+    if (icons < 0) return false;
+    g.font = g.fonts[LS_TYPE_LABEL];
+    cui_font_set_role(g.ui, CUI_FONT_BODY, g.fonts[LS_TYPE_BODY]);
+    cui_font_set_role(g.ui, CUI_FONT_MEDIUM, g.fonts[LS_TYPE_CONTROL]);
+    cui_font_set_role(g.ui, CUI_FONT_DISPLAY, g.fonts[LS_TYPE_HEADING]);
+    cui_font_set_role(g.ui, CUI_FONT_ICONS, icons);
+    return true;
 }
 
 int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd, _In_ int show) {
@@ -707,13 +837,11 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     g.sw = cui_sw_create();
     cui_sw_set_threads(g.sw, 1);             /* the capsule is tiny: no worker threads */
     g.ui = cui_create(&(cui_ctx_desc){ .renderer = cui_sw_iface(g.sw), .no_default_fonts = true });
-    g.font = g.ui ? ls__load_font() : -1;
-    if (!g.sw || !g.ui || g.font < 0) {
-        MessageBoxW(NULL, L"LangSwitch could not load the Segoe UI font.", L"LangSwitch", MB_ICONERROR);
+    if (!g.sw || !g.ui || !ls__load_fonts()) {
+        MessageBoxW(NULL, L"CSL could not load its embedded fonts.", L"CSL", MB_ICONERROR);
         return 1;
     }
-    cui_font_set_role(g.ui, CUI_FONT_BODY, g.font);
-    cui_font_set_role(g.ui, CUI_FONT_MEDIUM, g.font);
+    ls_interaction_defaults(&g.interaction);
 
     ls_appearance_init();
     ls_appearance_read(&g.appearance);
@@ -744,6 +872,7 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     ls__smart_apply_mode();
     g.hotkey_fix = RegisterHotKey(g.tray, LS_HOTKEY_FIX, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != 0;
     g.hotkey_undo = RegisterHotKey(g.tray, LS_HOTKEY_UNDO, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_BACK) != 0;
+    g.hotkey_island = RegisterHotKey(g.tray, LS_HOTKEY_ISLAND, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'I') != 0;
     WTSRegisterSessionNotification(g.tray, NOTIFY_FOR_THIS_SESSION);
 
     ls__set_visible(true);
@@ -760,7 +889,10 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     if (g.focus_hook) UnhookWinEvent(g.focus_hook);
     UnregisterHotKey(g.tray, LS_HOTKEY_FIX);
     UnregisterHotKey(g.tray, LS_HOTKEY_UNDO);
+    UnregisterHotKey(g.tray, LS_HOTKEY_ISLAND);
+    ls__suggest_keys(false);
     WTSUnRegisterSessionNotification(g.tray);
+    KillTimer(g.tray, LS_TIMER_POINTER);
     KillTimer(g.tray, LS_TIMER_SMART);
     KillTimer(g.tray, LS_TIMER_NOTICE);
     KillTimer(g.tray, LS_TIMER_EXPIRE);

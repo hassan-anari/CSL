@@ -3,23 +3,13 @@ target_link_libraries(test_logic PRIVATE ls_logic)
 ls_warnings(test_logic)
 add_test(NAME logic COMMAND test_logic)
 
-# The capsule drawn by CUI's software renderer. On Windows it uses the real
-# font (Segoe UI Semibold); elsewhere CUI's own Inter, for development.
-if(WIN32)
-    set(LS_TEST_FONT "C:/Windows/Fonts/seguisb.ttf")
-else()
-    set(LS_TEST_FONT "${cui_SOURCE_DIR}/assets/fonts/Inter-Medium.ttf")
-endif()
+# The island drawn by CUI's software renderer with the product's own embedded
+# resources (Vazirmatn, the Hugeicons subset), on every platform.
 add_executable(test_ui test_ui.c)
 target_link_libraries(test_ui PRIVATE ls_ui)
 ls_warnings(test_ui)
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/ui-previews)
-if(WIN32)
-    set(LS_TEST_FA_FONT "C:/Windows/Fonts/segoeui.ttf")   # Persian glyphs on Windows
-else()
-    set(LS_TEST_FA_FONT "${CMAKE_CURRENT_SOURCE_DIR}/fonts/Vazirmatn-Medium.ttf")   # test-only (OFL)
-endif()
-add_test(NAME ui COMMAND test_ui ${LS_TEST_FONT} ${CMAKE_BINARY_DIR}/ui-previews ${LS_TEST_FA_FONT})
+add_test(NAME ui COMMAND test_ui ${PROJECT_SOURCE_DIR}/resources ${CMAKE_BINARY_DIR}/ui-previews)
 
 add_executable(test_correct test_correct.c)
 target_link_libraries(test_correct PRIVATE ls_correct)

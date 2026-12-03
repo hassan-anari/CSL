@@ -34,3 +34,11 @@ END
 
 /* The correction engine's word index (tools/build_lexicon.py, see THIRD_PARTY_NOTICES.md). */
 2 RCDATA "../data/lexicon.bin"
+
+/* Typeface: Vazirmatn v33.003 (SIL OFL 1.1), static weights by role (see THIRD_PARTY_NOTICES.md). */
+10 RCDATA "Vazirmatn-Regular.ttf"
+11 RCDATA "Vazirmatn-Medium.ttf"
+12 RCDATA "Vazirmatn-SemiBold.ttf"
+13 RCDATA "Vazirmatn-Bold.ttf"
+/* Icons: Hugeicons Stroke Rounded free set (MIT), subset built by tools/build_icons.py. */
+14 RCDATA "hugeicons-csl.ttf"

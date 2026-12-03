@@ -65,57 +65,79 @@ TEST(labels_unknown_language) {
     CHECK(all_distinct(l, 2));
 }
 
-TEST(expanded_two_segments_is_162_dip) {
+TEST(open_two_segments_and_settings_is_208_dip) {
     float w[2] = { 20, 20 };
     ls_geometry g;
-    ls_compute_geometry(2, w, &g);
-    CHECK_NEAR(g.width, 162, 0.01);
+    ls_compute_geometry_ex(2, w, 1.0f, true, &g);
+    CHECK_NEAR(g.width, 208, 0.01);
     CHECK_NEAR(g.height, 46, 0.01);
     CHECK_NEAR(g.segments[0].x, 7, 0.01);
-    CHECK_NEAR(g.segments[1].x, 7 + 73 + 2, 0.01);
-    CHECK_NEAR(g.segments[0].h, 32, 0.01);        /* 46 - 2 x 7, inside the 31-34 target */
+    CHECK_NEAR(g.segments[1].x, 7 + 77 + 4, 0.01);
+    CHECK_NEAR(g.segments[0].h, 32, 0.01);
     CHECK_NEAR(g.segments[0].y, 7, 0.01);
+    CHECK(g.has_action);
+    CHECK_NEAR(g.action.w, 32, 0.01);
+    CHECK_NEAR(g.action.x + g.action.w + 7, 208, 0.01);
+    CHECK_NEAR(g.action.y, 7, 0.01);
+    ls_compute_geometry(2, w, &g);                    /* without the button */
+    CHECK_NEAR(g.width, 7 + 77 + 4 + 77 + 7, 0.01);
+    CHECK(!g.has_action);
 }
 
-TEST(expanded_grows_with_count) {
+TEST(open_grows_with_count_and_scale) {
     float w[4] = { 20, 20, 20, 20 };
-    ls_geometry g1, g3, g4;
-    ls_compute_geometry(1, w, &g1);
-    ls_compute_geometry(3, w, &g3);
-    ls_compute_geometry(4, w, &g4);
-    CHECK_NEAR(g1.width, 14 + 73, 0.01);
-    CHECK_NEAR(g3.width, 14 + 3 * 73 + 2 * 2, 0.01);
-    CHECK_NEAR(g4.width - g3.width, 75, 0.01);
+    ls_geometry g1, g3, g4, gs;
+    ls_compute_geometry_ex(1, w, 1.0f, true, &g1);
+    ls_compute_geometry_ex(3, w, 1.0f, true, &g3);
+    ls_compute_geometry_ex(4, w, 1.0f, true, &g4);
+    CHECK_NEAR(g1.width, 7 + 77 + 4 + 32 + 7, 0.01);
+    CHECK_NEAR(g4.width - g3.width, 81, 0.01);
+    float ws[2] = { 30, 30 };                         /* labels measured at 1.5 x 14 */
+    ls_compute_geometry_ex(2, ws, 1.5f, true, &gs);
+    CHECK_NEAR(gs.width, 208 * 1.5f, 0.01);
+    CHECK_NEAR(gs.height, 46 * 1.5f, 0.01);
+    CHECK_NEAR(gs.radius, 23 * 1.5f, 0.01);
 }
 
-TEST(expanded_wide_label_widens_all_segments) {
+TEST(open_wide_label_widens_all_segments) {
     float w[2] = { 20, 52 };   /* "EN-US" at 14 DIP */
     ls_geometry g;
-    ls_compute_geometry(2, w, &g);
+    ls_compute_geometry_ex(2, w, 1.0f, true, &g);
     CHECK_NEAR(g.segment_width, 52 + 28, 0.01);
     CHECK_NEAR(g.segments[0].w, g.segments[1].w, 0.001);
 }
 
 TEST(island_radii) {
-    CHECK_NEAR(LS_OUTER_RADIUS_DIP, 23, 0.001);           /* lower container corners */
-    CHECK_NEAR(LS_INNER_RADIUS_DIP, 16, 0.001);           /* segments: a full pill on 32 */
+    CHECK_NEAR(LS_OUTER_RADIUS_DIP * 2, LS_HEIGHT_DIP, 0.001);              /* fully round */
     CHECK_NEAR(LS_INNER_RADIUS_DIP * 2, LS_HEIGHT_DIP - 2 * LS_PADDING_DIP, 0.001);
-    { volatile float r = LS_COLLAPSED_RADIUS_DIP; CHECK(r >= 18 && r <= 22); }
+    CHECK_NEAR(LS_COLLAPSED_RADIUS_DIP * 2, LS_COLLAPSED_HEIGHT_DIP, 0.001);
     CHECK_NEAR(LS_TOP_MARGIN_DIP, 0, 0.0001);
 }
 
-TEST(collapsed_geometry) {
+TEST(idle_geometry) {
     ls_collapsed c;
-    ls_compute_collapsed(20, &c);                         /* "EN" at 14 DIP */
-    CHECK_NEAR(c.width, 70, 0.01);
-    CHECK_NEAR(c.height, 30, 0.01);
-    CHECK_NEAR(c.pill.x, 4, 0.01);
+    ls_compute_collapsed(20, &c);                         /* "EN" at 13 DIP */
+    CHECK_NEAR(c.width, 68, 0.01);
+    CHECK_NEAR(c.height, 26, 0.01);
+    CHECK_NEAR(c.pill.x, 3, 0.01);
     CHECK_NEAR(c.pill.w, 62, 0.01);
-    CHECK_NEAR(c.pill.h, 22, 0.01);
+    CHECK_NEAR(c.pill.h, 20, 0.01);
     ls_compute_collapsed(52, &c);                         /* "EN-US": grows to fit */
-    CHECK_NEAR(c.width, 52 + 2 * (4 + 12), 0.01);
+    CHECK_NEAR(c.width, 52 + 2 * (3 + 10), 0.01);
     ls_compute_collapsed(0, &c);
-    CHECK_NEAR(c.width, 70, 0.01);
+    CHECK_NEAR(c.width, 68, 0.01);
+    ls_compute_collapsed_ex(15, 0.75f, &c);
+    CHECK_NEAR(c.width, 51, 0.01);
+    CHECK_NEAR(c.height, 19.5f, 0.01);
+}
+
+TEST(island_shape_hit_test) {
+    ls_rectf r = { 10, 0, 68, 26 };
+    CHECK(ls_in_island_shape(r, 13, 44, 1));
+    CHECK(ls_in_island_shape(r, 13, 10.5f, 0.5f));           /* top corners are square */
+    CHECK(!ls_in_island_shape(r, 13, 10.5f, 25.5f));         /* lower corners round: outside */
+    CHECK(!ls_in_island_shape(r, 13, 9, 5));
+    CHECK(!ls_in_island_shape(r, 13, 44, 27));
 }
 
 TEST(geometry_empty) {
@@ -129,12 +151,13 @@ TEST(geometry_empty) {
 TEST(hit_testing) {
     float w[3] = { 20, 20, 20 };
     ls_geometry g;
-    ls_compute_geometry(3, w, &g);
+    ls_compute_geometry_ex(3, w, 1.0f, true, &g);
     CHECK(ls_hit_segment(&g, 10, 23) == 0);
     CHECK(ls_hit_segment(&g, 1, 23) == 0);             /* outer padding */
-    CHECK(ls_hit_segment(&g, 7 + 73 + 0.5f, 23) == 0); /* first half of the gap */
-    CHECK(ls_hit_segment(&g, 7 + 73 + 1.5f, 23) == 1); /* second half */
-    CHECK(ls_hit_segment(&g, g.width - 1, 23) == 2);
+    CHECK(ls_hit_segment(&g, 7 + 77 + 1.5f, 23) == 0); /* first half of the gap */
+    CHECK(ls_hit_segment(&g, 7 + 77 + 2.5f, 23) == 1); /* second half */
+    CHECK(ls_hit_segment(&g, g.segments[2].x + 5, 23) == 2);
+    CHECK(ls_hit_segment(&g, g.action.x + 5, 23) == -1);   /* the settings button is not a segment */
     CHECK(ls_hit_segment(&g, g.width + 1, 23) == -1);
     CHECK(ls_hit_segment(&g, 10, -1) == -1);
 }
@@ -142,13 +165,13 @@ TEST(hit_testing) {
 TEST(dpi_scaling_levels) {
     unsigned dpis[] = { 96, 120, 144, 168, 192 };
     int heights[] = { 46, 58, 69, 81, 92 };
-    int widths[] = { 162, 203, 243, 284, 324 };
-    int collapsed[] = { 30, 38, 45, 53, 60 };
+    int widths[] = { 208, 260, 312, 364, 416 };
+    int idle[] = { 26, 33, 39, 46, 52 };
     for (int i = 0; i < 5; i++) {
         float s = ls_scale_for_dpi(dpis[i]);
         CHECK(ls_dip_to_px(LS_HEIGHT_DIP, s) == heights[i]);
-        CHECK(ls_dip_to_px(162, s) == widths[i]);
-        CHECK(ls_dip_to_px(LS_COLLAPSED_HEIGHT_DIP, s) == collapsed[i]);
+        CHECK(ls_dip_to_px(208, s) == widths[i]);
+        CHECK(ls_dip_to_px(LS_COLLAPSED_HEIGHT_DIP, s) == idle[i]);
     }
     CHECK_NEAR(ls_scale_for_dpi(0), 1.0, 0.0001);
 }
@@ -156,12 +179,33 @@ TEST(dpi_scaling_levels) {
 TEST(placement_attached_to_top_center) {
     ls_recti work = { 0, 0, 1920, 1040 };
     int x, y;
-    ls_place(work, 162, 1.0f, &x, &y);
-    CHECK(x == (1920 - 162) / 2);
+    ls_place(work, 360, 1.0f, &x, &y);
+    CHECK(x == (1920 - 360) / 2);
     CHECK(y == 0);
-    ls_place(work, 243, 1.5f, &x, &y);
-    CHECK(x == (1920 - 243) / 2);
+    ls_place(work, 540, 1.5f, &x, &y);
+    CHECK(x == (1920 - 540) / 2);
     CHECK(y == 0);
+}
+
+TEST(placement_left_and_right) {
+    ls_recti work = { 0, 0, 1920, 1040 };
+    int x, y;
+    ls_place_ex(work, 360, 1.0f, LS_POS_TOP_LEFT, &x, &y);
+    CHECK(x == 24 && y == 0);
+    ls_place_ex(work, 360, 1.0f, LS_POS_TOP_RIGHT, &x, &y);
+    CHECK(x == 1920 - 24 - 360);
+    ls_place_ex(work, 540, 1.5f, LS_POS_TOP_RIGHT, &x, &y);
+    CHECK(x == 1920 - 36 - 540);
+    ls_recti neg = { -2560, -200, 0, 1240 };
+    ls_place_ex(neg, 720, 2.0f, LS_POS_TOP_LEFT, &x, &y);
+    CHECK(x == -2560 + 48 && y == -200);
+    ls_place_ex(neg, 720, 2.0f, LS_POS_TOP_RIGHT, &x, &y);
+    CHECK(x == -48 - 720);
+    ls_place_ex(neg, 720, 2.0f, LS_POS_TOP_CENTER, &x, &y);
+    CHECK(x == -2560 + (2560 - 720) / 2);
+    ls_recti small = { 100, 0, 400, 600 };                /* never outside the work area */
+    ls_place_ex(small, 290, 1.0f, LS_POS_TOP_RIGHT, &x, &y);
+    CHECK(x >= 100 && x + 290 <= 400);
 }
 
 TEST(placement_negative_coordinates) {
@@ -186,66 +230,210 @@ TEST(placement_wider_than_work_area) {
     CHECK(x == 100);
 }
 
-/* ---- state machine ---- */
+/* ---- interaction state machine ---- */
 
-static ls_island_output step(ls_island *s, double now, bool inside, float progress) {
-    ls_island_input in;
-    memset(&in, 0, sizeof in);
-    in.now = now; in.visible = true; in.pointer_inside = inside; in.progress = progress;
-    return ls_island_step(s, &in);
+typedef struct sim { ls_island s; ls_island_input in; } sim;
+
+static void sim_init(sim *m) {
+    ls_island_init(&m->s);
+    memset(&m->in, 0, sizeof m->in);
+    m->in.visible = true;
+    ls_interaction_defaults(&m->in.cfg);
 }
 
-TEST(island_expands_on_enter_and_collapses_after_delay) {
-    ls_island s;
-    ls_island_init(&s);
-    ls_island_output o = step(&s, 0.0, false, 0.0f);
-    CHECK(o.state == LS_ISLAND_COLLAPSED && o.target == 0.0f && o.wake_after < 0);
-    o = step(&s, 1.0, true, 0.0f);
-    CHECK(o.state == LS_ISLAND_EXPANDING && o.target == 1.0f);
-    o = step(&s, 1.1, true, 0.6f);
-    CHECK(o.state == LS_ISLAND_EXPANDING);
-    o = step(&s, 1.3, true, 1.0f);
-    CHECK(o.state == LS_ISLAND_EXPANDED);
-    o = step(&s, 2.0, false, 1.0f);            /* left: held open for the delay */
-    CHECK(o.state == LS_ISLAND_EXPANDED && o.target == 1.0f);
-    CHECK_NEAR(o.wake_after, LS_COLLAPSE_DELAY, 0.001);
-    o = step(&s, 2.15, false, 1.0f);
-    CHECK(o.target == 1.0f);
-    CHECK_NEAR(o.wake_after, 0.05, 0.001);
-    o = step(&s, 2.21, false, 1.0f);           /* delay over */
+static ls_island_output sim_at(sim *m, double now) {
+    m->in.now = now;
+    ls_island_output o = ls_island_step(&m->s, &m->in);
+    m->in.open_request = false;
+    return o;
+}
+
+TEST(defaults) {
+    ls_interaction_config c;
+    ls_interaction_defaults(&c);
+    CHECK(c.method == LS_ACTIVATE_DELAYED);
+    CHECK_NEAR(c.hover_delay, 0.45, 0.0001);
+    CHECK_NEAR(c.collapse_delay, 0.25, 0.0001);
+    CHECK(c.click_through && c.drag_protection);
+}
+
+TEST(delayed_hover_opens_after_dwell_and_collapses_after_delay) {
+    sim m;
+    sim_init(&m);
+    ls_island_output o = sim_at(&m, 0.0);
+    CHECK(o.state == LS_ISLAND_IDLE && o.target == 0.0f && !o.interactive && o.wake_after < 0);
+    m.in.pointer_in_idle = m.in.pointer_in_island = true;
+    o = sim_at(&m, 1.0);
+    CHECK(o.state == LS_ISLAND_HOVER_PENDING && !o.interactive);
+    CHECK_NEAR(o.wake_after, 0.45, 0.001);
+    o = sim_at(&m, 1.3);
+    CHECK(o.state == LS_ISLAND_HOVER_PENDING && o.target == 0.0f);
+    o = sim_at(&m, 1.45);
+    CHECK(o.state == LS_ISLAND_EXPANDING && o.target == 1.0f && o.interactive);
+    m.in.progress = 1.0f;
+    o = sim_at(&m, 1.7);
+    CHECK(o.state == LS_ISLAND_INTERACTIVE);
+    m.in.pointer_in_idle = m.in.pointer_in_island = false;
+    o = sim_at(&m, 2.0);                        /* left: held open, input released */
+    CHECK(o.state == LS_ISLAND_COLLAPSE_PENDING && o.target == 1.0f && !o.interactive);
+    CHECK_NEAR(o.wake_after, 0.25, 0.001);
+    o = sim_at(&m, 2.26);
     CHECK(o.state == LS_ISLAND_COLLAPSING && o.target == 0.0f && o.wake_after < 0);
-    o = step(&s, 2.5, false, 0.0f);
-    CHECK(o.state == LS_ISLAND_COLLAPSED);
+    m.in.progress = 0.0f;
+    o = sim_at(&m, 2.6);
+    CHECK(o.state == LS_ISLAND_IDLE);
 }
 
-TEST(island_reenter_during_delay_and_collapse_reverses) {
-    ls_island s;
-    ls_island_init(&s);
-    step(&s, 0.0, true, 1.0f);
-    step(&s, 1.0, false, 1.0f);                /* delay starts */
-    ls_island_output o = step(&s, 1.1, true, 1.0f);
-    CHECK(o.target == 1.0f && o.wake_after < 0);
-    o = step(&s, 1.2, false, 1.0f);            /* a fresh delay, not the old one */
-    CHECK_NEAR(o.wake_after, LS_COLLAPSE_DELAY, 0.001);
-    o = step(&s, 1.5, false, 0.7f);            /* collapsing */
-    CHECK(o.state == LS_ISLAND_COLLAPSING);
-    o = step(&s, 1.55, true, 0.5f);            /* re-entry mid-collapse reverses */
-    CHECK(o.state == LS_ISLAND_EXPANDING && o.target == 1.0f);
+TEST(quick_pass_and_dwell_never_accumulate) {
+    sim m;
+    sim_init(&m);
+    m.in.pointer_in_idle = true;
+    sim_at(&m, 0.0);
+    sim_at(&m, 0.3);
+    m.in.pointer_in_idle = false;
+    sim_at(&m, 0.35);
+    m.in.pointer_in_idle = true;
+    ls_island_output o = sim_at(&m, 0.4);
+    CHECK(o.target == 0.0f);
+    o = sim_at(&m, 0.7);                        /* 0.3 + 0.3 would be 0.6: no */
+    CHECK(o.target == 0.0f && o.state == LS_ISLAND_HOVER_PENDING);
+    o = sim_at(&m, 0.85);
+    CHECK(o.target == 1.0f);
 }
 
-TEST(island_hidden_and_correction_states) {
-    ls_island s;
-    ls_island_init(&s);
-    ls_island_input in;
-    memset(&in, 0, sizeof in);
-    in.visible = false;
-    CHECK(ls_island_step(&s, &in).state == LS_ISLAND_HIDDEN);
-    in.visible = true; in.suggestion = true; in.now = 1.0;
-    ls_island_output o = ls_island_step(&s, &in);
-    CHECK(o.state == LS_ISLAND_CORRECTION_SUGGESTION && o.target == 1.0f);
-    in.suggestion = false; in.result = true;
-    CHECK(ls_island_step(&s, &in).state == LS_ISLAND_CORRECTION_RESULT);
-    CHECK(strcmp(ls_island_state_name(LS_ISLAND_EXPANDING), "EXPANDING") == 0);
+TEST(press_cancels_and_needs_fresh_visit) {
+    sim m;
+    sim_init(&m);
+    m.in.pointer_in_idle = true;
+    sim_at(&m, 0.0);
+    m.in.buttons = true;
+    ls_island_output o = sim_at(&m, 0.2);
+    CHECK(o.target == 0.0f && !o.interactive);
+    m.in.buttons = false;
+    o = sim_at(&m, 0.3);
+    o = sim_at(&m, 2.0);
+    CHECK(o.target == 0.0f);                    /* the visit is spent */
+    m.in.pointer_in_idle = false;
+    sim_at(&m, 2.1);
+    m.in.pointer_in_idle = true;
+    sim_at(&m, 2.2);
+    o = sim_at(&m, 2.7);
+    CHECK(o.target == 1.0f && o.interactive);
+}
+
+TEST(no_drag_protection_still_waits_for_release) {
+    sim m;
+    sim_init(&m);
+    m.in.cfg.drag_protection = false;
+    m.in.pointer_in_idle = true;
+    m.in.buttons = true;
+    ls_island_output o = sim_at(&m, 0.0);
+    o = sim_at(&m, 1.0);
+    CHECK(o.target == 0.0f && !o.interactive);
+    m.in.buttons = false;
+    o = sim_at(&m, 1.1);
+    CHECK(o.state == LS_ISLAND_HOVER_PENDING);
+    o = sim_at(&m, 1.56);
+    CHECK(o.target == 1.0f);
+}
+
+TEST(ownership_frozen_while_a_button_is_held) {
+    sim m;
+    sim_init(&m);
+    m.in.cfg.method = LS_ACTIVATE_INSTANT;
+    m.in.pointer_in_idle = m.in.pointer_in_island = true;
+    ls_island_output o = sim_at(&m, 0.0);
+    CHECK(o.interactive);
+    m.in.buttons = true;                        /* press on a segment */
+    sim_at(&m, 0.1);
+    m.in.pointer_in_idle = m.in.pointer_in_island = false;   /* dragged out */
+    o = sim_at(&m, 1.0);
+    CHECK(o.interactive && o.target == 1.0f);   /* CSL's gesture: kept */
+    m.in.buttons = false;
+    o = sim_at(&m, 1.1);
+    CHECK(!o.interactive);
+    /* the other way: a press that started outside never makes the island take input mid-gesture */
+    sim n;
+    sim_init(&n);
+    n.in.cfg.method = LS_ACTIVATE_SHORTCUT;
+    n.in.buttons = true;
+    sim_at(&n, 0.0);
+    n.in.open_request = true;                   /* shortcut while a drag is in progress */
+    o = sim_at(&n, 0.1);
+    CHECK(o.target == 1.0f && !o.interactive);
+    n.in.buttons = false;
+    o = sim_at(&n, 0.2);
+    CHECK(o.interactive);
+}
+
+TEST(instant_alt_and_shortcut_policies) {
+    sim m;
+    sim_init(&m);
+    m.in.cfg.method = LS_ACTIVATE_INSTANT;
+    m.in.pointer_in_idle = true;
+    CHECK(sim_at(&m, 0.0).target == 1.0f);
+    sim a;
+    sim_init(&a);
+    a.in.cfg.method = LS_ACTIVATE_ALT;
+    a.in.pointer_in_idle = true;
+    CHECK(sim_at(&a, 0.0).target == 0.0f);
+    CHECK(sim_at(&a, 2.0).target == 0.0f);
+    a.in.alt = true;
+    CHECK(sim_at(&a, 2.1).target == 1.0f);
+    sim k;
+    sim_init(&k);
+    k.in.cfg.method = LS_ACTIVATE_SHORTCUT;
+    k.in.pointer_in_idle = true;
+    CHECK(sim_at(&k, 0.0).target == 0.0f);
+    CHECK(sim_at(&k, 5.0).target == 0.0f);
+    k.in.pointer_in_idle = false;
+    k.in.open_request = true;
+    ls_island_output o = sim_at(&k, 6.0);
+    CHECK(o.target == 1.0f && o.interactive);
+    o = sim_at(&k, 8.0);
+    CHECK(o.target == 1.0f);                    /* waits for the pointer */
+    o = sim_at(&k, 6.0 + LS_SHORTCUT_GRACE + 0.01);
+    CHECK(o.target == 0.0f);                    /* never pointed at: closes */
+    k.in.open_request = true;
+    sim_at(&k, 20.0);
+    k.in.open_request = true;                   /* pressed again: toggles closed */
+    CHECK(sim_at(&k, 20.5).target == 0.0f);
+}
+
+TEST(click_through_off_keeps_idle_island_interactive) {
+    sim m;
+    sim_init(&m);
+    m.in.cfg.click_through = false;
+    ls_island_output o = sim_at(&m, 0.0);
+    CHECK(o.state == LS_ISLAND_IDLE && o.interactive && o.target == 0.0f);
+}
+
+TEST(hidden_suggestion_and_feedback_states) {
+    sim m;
+    sim_init(&m);
+    m.in.visible = false;
+    ls_island_output o = sim_at(&m, 0.0);
+    CHECK(o.state == LS_ISLAND_HIDDEN && !o.interactive);
+    m.in.visible = true; m.in.suggestion = true;
+    o = sim_at(&m, 1.0);
+    CHECK(o.state == LS_ISLAND_SUGGESTION && o.target == 1.0f && o.interactive);
+    m.in.suggestion = false; m.in.feedback = true;
+    o = sim_at(&m, 1.1);
+    CHECK(o.state == LS_ISLAND_FEEDBACK && !o.interactive);
+    m.in.feedback = false;
+    m.in.progress = 0.0f;
+    o = sim_at(&m, 1.2);
+    CHECK(o.state == LS_ISLAND_IDLE && o.target == 0.0f);
+    CHECK(strcmp(ls_island_state_name(LS_ISLAND_HOVER_PENDING), "HOVER_PENDING") == 0);
+    CHECK(strcmp(ls_island_state_name(LS_ISLAND_COLLAPSE_PENDING), "COLLAPSE_PENDING") == 0);
+}
+
+TEST(font_metric_parsing_rejects_garbage) {
+    unsigned char junk[64];
+    memset(junk, 0xAB, sizeof junk);
+    CHECK(ls_font_cap_ratio(junk, sizeof junk) == 0.0f);
+    CHECK(ls_font_cap_ratio(NULL, 0) == 0.0f);
+    CHECK(ls_font_ascent_ratio(junk, 5) == 0.0f);
 }
 
 TEST(contrast_text_choice) {
@@ -281,21 +469,30 @@ int main(void) {
     RUN(labels_same_language_same_region_are_numbered);
     RUN(labels_mixed_duplicates_never_merge);
     RUN(labels_unknown_language);
-    RUN(expanded_two_segments_is_162_dip);
-    RUN(expanded_grows_with_count);
-    RUN(expanded_wide_label_widens_all_segments);
+    RUN(open_two_segments_and_settings_is_208_dip);
+    RUN(open_grows_with_count_and_scale);
+    RUN(open_wide_label_widens_all_segments);
     RUN(island_radii);
-    RUN(collapsed_geometry);
+    RUN(idle_geometry);
+    RUN(island_shape_hit_test);
     RUN(geometry_empty);
     RUN(hit_testing);
     RUN(dpi_scaling_levels);
     RUN(placement_attached_to_top_center);
+    RUN(placement_left_and_right);
     RUN(placement_negative_coordinates);
     RUN(placement_respects_work_area_top);
     RUN(placement_wider_than_work_area);
-    RUN(island_expands_on_enter_and_collapses_after_delay);
-    RUN(island_reenter_during_delay_and_collapse_reverses);
-    RUN(island_hidden_and_correction_states);
+    RUN(defaults);
+    RUN(delayed_hover_opens_after_dwell_and_collapses_after_delay);
+    RUN(quick_pass_and_dwell_never_accumulate);
+    RUN(press_cancels_and_needs_fresh_visit);
+    RUN(no_drag_protection_still_waits_for_release);
+    RUN(ownership_frozen_while_a_button_is_held);
+    RUN(instant_alt_and_shortcut_policies);
+    RUN(click_through_off_keeps_idle_island_interactive);
+    RUN(hidden_suggestion_and_feedback_states);
+    RUN(font_metric_parsing_rejects_garbage);
     RUN(contrast_text_choice);
     RUN(startup_command_quotes_paths_with_spaces);
     return TEST_SUMMARY();

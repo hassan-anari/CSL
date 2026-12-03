@@ -1,40 +1,52 @@
 /*
- * LangSwitch: the Dynamic Island, drawn and hit tested with CUI
- * (see include/ls_ui.h).
+ * CSL: the Dynamic Island, drawn and hit tested with CUI (see include/ls_ui.h).
  *
  * One CUI canvas covers the native window. The island is drawn inside it,
- * centered and hanging from the top edge. One CUI spring drives the
- * expansion (width from the center, height from the top), one the accent
- * pill. The state machine (ls_island_step) decides the target; reversing
- * mid-animation only changes the spring's target. Frames are requested only
- * while a spring moves or the collapse delay runs; reduced motion snaps.
+ * hanging from the top edge (centered, or anchored left / right). One CUI
+ * spring drives the opening (width from the anchor, height from the top), one
+ * the accent pill, one the correction surface. The interaction state machine
+ * (ls_island_step) decides the target and whether the window takes input;
+ * reversing mid-animation only changes the spring's target. Frames are
+ * requested only while a spring moves or a timed change is due; reduced
+ * motion snaps.
+ *
+ * Text: Vazirmatn by role (ls_design.h). Language labels are centered on
+ * their cap height, so Latin labels sit on the optical center of the segment
+ * at every size. Icons: the Hugeicons subset (CUI_FONT_ICONS role).
  */
 #include "ls_ui.h"
 
 #include <stdio.h>
 #include <string.h>
 
-/* ---- correction surface ---- */
+/* ---- helpers ---- */
 
-#define LS__N_HEAD 12.0f
-#define LS__N_ORIG 13.0f
-#define LS__N_CORR 15.0f
-#define LS__N_BTN  13.0f
-#define LS__N_BTN_H 28.0f
+static float ls__k(const ls_view *v) { return v->scale > 0.1f ? v->scale : 1.0f; }
 
-typedef struct ls__nlayout {
-    float w, h;
-    int lines;                        /* corrected text lines */
-    int line_start[LS_NOTICE_LINES], line_len[LS_NOTICE_LINES];
-    bool ellipsis;                    /* last line ends with "…" */
-    float y_head, y_orig, y_corr, line_h, y_btn;
-    ls_rectf apply, dismiss;
-    bool result;
-} ls__nlayout;
+static cui_font ls__font(const ls_view *v, ls_type_role role) {
+    cui_font f = v->fonts[role];
+    return f ? f : v->font;
+}
 
 static float ls__w(cui_ctx *ui, cui_font f, float size, const char *s, int n) {
     return n > 0 ? cui_measure_text(ui, f, size, s, n).width : 0.0f;
 }
+
+static cui_color ls__c(ls_rgb c, float alpha) {
+    if (alpha < 0) alpha = 0;
+    if (alpha > 1) alpha = 1;
+    cui_color out = { c.r, c.g, c.b, (uint8_t)(alpha * 255.0f + 0.5f) };
+    if (out.a == 0) out.r = out.g = out.b = 0;
+    return out;
+}
+
+static float ls__lerp(float a, float b, float t) { return a + (b - a) * t; }
+static float ls__clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
+static ls_rectf ls__lerp_rect(ls_rectf a, ls_rectf b, float t) {
+    ls_rectf r = { ls__lerp(a.x, b.x, t), ls__lerp(a.y, b.y, t), ls__lerp(a.w, b.w, t), ls__lerp(a.h, b.h, t) };
+    return r;
+}
+static bool ls__in(ls_rectf r, float x, float y) { return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h; }
 
 /* Greedy wrapping at spaces with shaped widths. */
 static int ls__wrap(cui_ctx *ui, cui_font f, float size, const char *s, int n, float maxw,
@@ -67,6 +79,7 @@ static int ls__wrap(cui_ctx *ui, cui_font f, float size, const char *s, int n, f
     return lines;
 }
 
+/* First strong direction of a UTF-8 run: Persian/Arabic block -> RTL. */
 static bool ls__rtl(const char *s, int n) {
     for (int i = 0; i < n;) {
         uint32_t cp = 0;
@@ -81,50 +94,141 @@ static bool ls__rtl(const char *s, int n) {
     return false;
 }
 
+/* Draws s centered in r. Latin labels: the baseline goes half the cap height
+ * below the center (optical centering, any size); without cap metrics, the
+ * line box is centered. */
+static void ls__center_text(cui_ctx *ui, cui_font f, float size, float cap_ratio, ls_rectf r, float ox, float oy,
+                            const char *s, cui_color c) {
+    int len = (int)strlen(s);
+    if (len <= 0) return;
+    cui_text_metrics m = cui_measure_text(ui, f, size, s, len);
+    float tx = ox + r.x + (r.w - m.width) * 0.5f;
+    float ty;
+    if (cap_ratio > 0.0f) ty = oy + r.y + r.h * 0.5f + cap_ratio * size * 0.5f - m.ascent;
+    else ty = oy + r.y + (r.h - m.line_height) * 0.5f;
+    cui_draw_text(ui, f, size, (cui_vec2){ tx, ty }, c, s, len);
+}
+
+/* Strong direction of one word: 1 RTL, 0 LTR, -1 neutral (digits, punctuation). */
+static int ls__word_dir(const char *s, int n) {
+    for (int i = 0; i < n;) {
+        unsigned char c = (unsigned char)s[i];
+        int k = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        uint32_t cp = c;
+        if (k == 2 && i + 1 < n) cp = ((uint32_t)(c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F);
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return 0;
+        if (cp >= 0x0590 && cp <= 0x08FF) return 1;
+        i += k;
+    }
+    return -1;
+}
+
+/* A line of text vertically centered on y_mid (by its line box). Text whose
+ * first strong character is Persian is an RTL paragraph: it is right-aligned
+ * and its directional runs are ordered right to left (so "سلام API" reads
+ * with API on the left), each run shaped by CUI. Other text is LTR. */
+static void ls__line_mid(cui_ctx *ui, cui_font f, float size, float x, float y_mid, float w, const char *s, int n,
+                         cui_color c, bool ellipsis, bool allow_rtl) {
+    char buf[700];
+    if (n > (int)sizeof buf - 4) n = (int)sizeof buf - 4;
+    if (n < 0) n = 0;
+    memcpy(buf, s, (size_t)n);
+    if (ellipsis) { memcpy(buf + n, "\xE2\x80\xA6", 3); n += 3; }
+    if (n == 0) return;
+    cui_text_metrics m = cui_measure_text(ui, f, size, buf, n);
+    float y = y_mid - m.line_height * 0.5f;
+    if (!(allow_rtl && ls__rtl(buf, n))) {
+        cui_draw_text(ui, f, size, (cui_vec2){ x, y }, c, buf, n);
+        return;
+    }
+    /* words, each with a direction (neutral words take the previous one) */
+    enum { MAXW = 96 };
+    int ws[MAXW], wl[MAXW], wd[MAXW], nw = 0, prev = 1;
+    for (int i = 0; i < n && nw < MAXW;) {
+        while (i < n && buf[i] == ' ') i++;
+        if (i >= n) break;
+        int e = i;
+        while (e < n && buf[e] != ' ') e++;
+        int d = ls__word_dir(buf + i, e - i);
+        if (d < 0) d = prev;
+        ws[nw] = i; wl[nw] = e - i; wd[nw] = d; nw++;
+        prev = d;
+        i = e;
+    }
+    /* runs of same-direction words, placed from the right edge in logical order */
+    float space = ls__w(ui, f, size, " ", 1);
+    float cursor = x + w;
+    for (int i = 0; i < nw;) {
+        int j = i;
+        while (j + 1 < nw && wd[j + 1] == wd[i]) j++;
+        int start = ws[i], len = ws[j] + wl[j] - ws[i];
+        float rw = ls__w(ui, f, size, buf + start, len);
+        cursor -= rw;
+        cui_draw_text(ui, f, size, (cui_vec2){ cursor, y }, c, buf + start, len);
+        cursor -= space;
+        i = j + 1;
+    }
+}
+
+/* ---- correction surfaces ---- */
+
+typedef struct ls__nlayout {
+    float w, h;
+    int lines;                        /* corrected text lines */
+    int line_start[LS_NOTICE_LINES], line_len[LS_NOTICE_LINES];
+    bool ellipsis;                    /* last line ends with "…" */
+    float y_head, y_orig, y_corr, line_h, y_btn;
+    ls_rectf apply, dismiss;
+    bool result;
+} ls__nlayout;
+
 static void ls__notice_layout(cui_ctx *ui, const ls_view *v, ls__nlayout *L) {
     memset(L, 0, sizeof *L);
     const ls_notice *nt = &v->notice;
-    cui_font f = v->font;
-    const float pad = LS_NOTICE_PAD_DIP;
+    const float k = ls__k(v), pad = LS_NOTICE_PAD_DIP * k;
+    cui_font fb = ls__font(v, LS_TYPE_BODY), fc = ls__font(v, LS_TYPE_CONTROL);
     if (nt->kind == LS_NOTICE_RESULT) {
         const char *m = nt->message ? nt->message : "";
         L->result = true;
-        L->w = ls__w(ui, f, LS__N_ORIG, m, (int)strlen(m)) + 2 * 18.0f + 14.0f;
-        if (L->w < 120.0f) L->w = 120.0f;
-        if (L->w > LS_NOTICE_MAX_WIDTH_DIP) L->w = LS_NOTICE_MAX_WIDTH_DIP;
-        L->h = 34.0f;
+        L->w = ls__w(ui, fc, LS_TEXT_CONTROL * k, m, (int)strlen(m)) + LS_ICON_SMALL * k + 2 * pad + 8.0f * k;
+        if (L->w < 120.0f * k) L->w = 120.0f * k;
+        if (L->w > LS_NOTICE_MAX_WIDTH_DIP * k) L->w = LS_NOTICE_MAX_WIDTH_DIP * k;
+        L->h = 34.0f * k;
         return;
     }
     const char *orig = nt->original ? nt->original : "", *corr = nt->corrected ? nt->corrected : "";
-    float want = ls__w(ui, f, LS__N_CORR, corr, (int)strlen(corr)) + 2 * pad;
-    float ow = ls__w(ui, f, LS__N_ORIG, orig, (int)strlen(orig)) + 2 * pad;
+    cui_font fp = ls__font(v, LS_TYPE_CONTROL);
+    float want = ls__w(ui, fp, LS_TEXT_PREVIEW * k, corr, (int)strlen(corr)) + 2 * pad;
+    float ow = ls__w(ui, fb, LS_TEXT_BODY * k, orig, (int)strlen(orig)) + 2 * pad;
     if (ow > want) want = ow;
-    L->w = want < LS_NOTICE_MIN_WIDTH_DIP ? LS_NOTICE_MIN_WIDTH_DIP : want > LS_NOTICE_MAX_WIDTH_DIP ? LS_NOTICE_MAX_WIDTH_DIP : want;
-    L->lines = ls__wrap(ui, f, LS__N_CORR, corr, (int)strlen(corr), L->w - 2 * pad, L->line_start, L->line_len,
+    float lo = LS_NOTICE_MIN_WIDTH_DIP * k, hi = LS_NOTICE_MAX_WIDTH_DIP * k;
+    L->w = want < lo ? lo : want > hi ? hi : want;
+    L->lines = ls__wrap(ui, fp, LS_TEXT_PREVIEW * k, corr, (int)strlen(corr), L->w - 2 * pad, L->line_start, L->line_len,
                         LS_NOTICE_LINES, &L->ellipsis);
     if (nt->cut) L->ellipsis = true;
     if (L->lines == 0) L->lines = 1;
-    L->line_h = 21.0f;
-    L->y_head = 8.0f;
-    L->y_orig = L->y_head + 20.0f;
-    L->y_corr = L->y_orig + 21.0f;
-    L->y_btn = L->y_corr + L->line_h * (float)L->lines + 8.0f;
-    L->h = L->y_btn + LS__N_BTN_H + 10.0f;
-    float bw_apply = ls__w(ui, f, LS__N_BTN, "Apply", 5) + 28.0f, bw_dis = ls__w(ui, f, LS__N_BTN, "Dismiss", 7) + 24.0f;
-    L->apply = (ls_rectf){ L->w - pad - bw_apply, L->y_btn, bw_apply, LS__N_BTN_H };
-    L->dismiss = (ls_rectf){ L->apply.x - 6.0f - bw_dis, L->y_btn, bw_dis, LS__N_BTN_H };
+    L->line_h = 23.0f * k;
+    L->y_head = 20.0f * k;                         /* centers of the rows */
+    L->y_orig = L->y_head + 24.0f * k;
+    L->y_corr = L->y_orig + 22.0f * k;             /* center of the first corrected line */
+    L->y_btn = L->y_corr + L->line_h * ((float)L->lines - 0.5f) + 10.0f * k;
+    L->h = L->y_btn + LS_BUTTON_HEIGHT * k + 12.0f * k;
+    float bw_apply = ls__w(ui, fc, LS_TEXT_CONTROL * k, "Apply", 5) + 30.0f * k + LS_ICON_SMALL * k;
+    float bw_dis = ls__w(ui, fc, LS_TEXT_CONTROL * k, "Dismiss", 7) + 26.0f * k;
+    L->apply = (ls_rectf){ L->w - pad - bw_apply, L->y_btn, bw_apply, LS_BUTTON_HEIGHT * k };
+    L->dismiss = (ls_rectf){ L->apply.x - 8.0f * k - bw_dis, L->y_btn, bw_dis, LS_BUTTON_HEIGHT * k };
 }
-
 
 typedef struct ls__paint {
     ls_view view;
-    ls_geometry geo;          /* expanded, relative to the expanded island */
-    ls_collapsed col;         /* collapsed, relative to the collapsed island */
+    ls_geometry geo;          /* open, relative to the open island */
+    ls_collapsed col;         /* idle, relative to the idle island */
     float canvas_w;
-    float t;                  /* expansion 0..1 */
-    float pill_x;             /* animated pill position in expanded geometry */
+    float t;                  /* opening 0..1 */
+    float pill_x;             /* animated pill position in open geometry */
     float pill_alpha;
-    int hovered;
+    float opacity;            /* surface opacity this frame */
+    int hovered;              /* segment, or LS__HOVER_ACTION */
     ls_rectf island;
     float radius;
     float n;                  /* correction surface 0..1 */
@@ -132,19 +236,92 @@ typedef struct ls__paint {
     int hover_btn;            /* 1 apply, 2 dismiss */
 } ls__paint;
 
-static cui_color ls__c(ls_rgb c, float alpha) {
-    if (alpha < 0) alpha = 0;
-    if (alpha > 1) alpha = 1;
-    cui_color out = { c.r, c.g, c.b, (uint8_t)(alpha * 255.0f + 0.5f) };
-    if (out.a == 0) out.r = out.g = out.b = 0;
-    return out;
+#define LS__HOVER_ACTION 100
+
+/* x of an island of width w in the canvas, by alignment */
+static float ls__anchor_x(const ls_view *v, float canvas_w, float w) {
+    if (v->align < 0) return 0.0f;
+    if (v->align > 0) return canvas_w - w;
+    return (canvas_w - w) * 0.5f;
 }
 
-static float ls__lerp(float a, float b, float t) { return a + (b - a) * t; }
-static float ls__clamp01(float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; }
-static ls_rectf ls__lerp_rect(ls_rectf a, ls_rectf b, float t) {
-    ls_rectf r = { ls__lerp(a.x, b.x, t), ls__lerp(a.y, b.y, t), ls__lerp(a.w, b.w, t), ls__lerp(a.h, b.h, t) };
-    return r;
+static void ls__paint_notice(cui_ctx *ui, const ls__paint *p, float ox, float oy) {
+    const ls_view *v = &p->view;
+    const ls_palette *pal = &v->palette;
+    const ls_notice *nt = &v->notice;
+    const ls__nlayout *L = &p->nl;
+    const float k = ls__k(v), pad = LS_NOTICE_PAD_DIP * k;
+    float a = p->n <= 0.9f ? 0.0f : (p->n - 0.9f) * 10.0f;    /* content once the shape is (nearly) there */
+    if (a <= 0.0f || nt->kind == LS_NOTICE_NONE) return;
+    cui_font fb = ls__font(v, LS_TYPE_BODY), fc = ls__font(v, LS_TYPE_CONTROL);
+    /* anchored to the island's bottom while it finishes growing, so nothing
+     * ever sits outside its rounded shape */
+    float x0 = ox + p->island.x + (p->island.w - L->w) * 0.5f, y0 = oy + (p->island.h - L->h);
+    if (L->result) {
+        const char *m = nt->message ? nt->message : "";
+        const char *icon = nt->icon == LS_FEEDBACK_UNDO ? LS_ICON_UNDO : nt->icon == LS_FEEDBACK_WARNING ? LS_ICON_WARNING : LS_ICON_CHECK;
+        cui_color ic = nt->success ? ls__c(pal->accent, a) : ls__c(pal->text, a * LS_OPACITY_MUTED);
+        if (pal->high_contrast) ic = ls__c(pal->text, a);
+        float is = LS_ICON_SMALL * k;
+        cui_draw_icon(ui, icon, (cui_rect){ x0 + pad, y0, is, L->h }, is, ic);
+        ls__line_mid(ui, fc, LS_TEXT_CONTROL * k, x0 + pad + is + 8.0f * k, y0 + L->h * 0.5f, L->w, m, (int)strlen(m),
+                     ls__c(pal->text, a), false, false);
+        return;
+    }
+    /* header: indicator, English heading, direction */
+    float is = LS_ICON_SMALL * k;
+    cui_draw_icon(ui, LS_ICON_MAGIC, (cui_rect){ x0 + pad, y0 + L->y_head - is * 0.5f, is, is }, is,
+                  pal->high_contrast ? ls__c(pal->text, a) : ls__c(pal->accent, a));
+    ls__line_mid(ui, fc, LS_TEXT_CAPTION * k, x0 + pad + is + 6.0f * k, y0 + L->y_head, L->w, "Correction suggestion", 21,
+                 ls__c(pal->text, LS_OPACITY_MUTED * a), false, false);
+    /* direction chip: source, a chevron, target */
+    const char *fl = nt->from_label ? nt->from_label : "", *tl = nt->to_label ? nt->to_label : "";
+    float fw = ls__w(ui, fc, LS_TEXT_CAPTION * k, fl, (int)strlen(fl)), tw = ls__w(ui, fc, LS_TEXT_CAPTION * k, tl, (int)strlen(tl));
+    float cs = 12.0f * k, gap = 3.0f * k;
+    float chip_w = fw + tw + cs + 2 * gap + 16.0f * k, chip_h = 20.0f * k;
+    cui_rect chip = { x0 + L->w - pad - chip_w, y0 + L->y_head - chip_h * 0.5f, chip_w, chip_h };
+    cui_draw_rect(ui, chip, CUI_CORNERS(chip_h * 0.5f), ls__c(pal->text, 0.08f * a));
+    float cx0 = chip.x + 8.0f * k;
+    cui_color chc = ls__c(pal->text, 0.8f * a);
+    ls__line_mid(ui, fc, LS_TEXT_CAPTION * k, cx0, y0 + L->y_head, fw + 2, fl, (int)strlen(fl), chc, false, false);
+    cui_draw_icon(ui, LS_ICON_CHEVRON_RIGHT, (cui_rect){ cx0 + fw + gap, chip.y, cs, chip.h }, cs, chc);
+    ls__line_mid(ui, fc, LS_TEXT_CAPTION * k, cx0 + fw + gap + cs + gap, y0 + L->y_head, tw + 2, tl, (int)strlen(tl), chc, false, false);
+    /* original, dimmed, one line, in its own direction */
+    const char *orig = nt->original ? nt->original : "";
+    int os[1] = { 0 }, ol[1] = { 0 };
+    bool oe;
+    ls__wrap(ui, fb, LS_TEXT_BODY * k, orig, (int)strlen(orig), L->w - 2 * pad, os, ol, 1, &oe);
+    ls__line_mid(ui, fb, LS_TEXT_BODY * k, x0 + pad, y0 + L->y_orig, L->w - 2 * pad, orig + os[0], ol[0],
+                 ls__c(pal->text, 0.55f * a), oe || nt->cut, true);
+    /* corrected, wrapped, in its own direction */
+    const char *corr = nt->corrected ? nt->corrected : "";
+    for (int i = 0; i < L->lines; i++)
+        ls__line_mid(ui, fc, LS_TEXT_PREVIEW * k, x0 + pad, y0 + L->y_corr + L->line_h * (float)i, L->w - 2 * pad,
+                     corr + L->line_start[i], L->line_len[i], ls__c(pal->text, a), L->ellipsis && i == L->lines - 1, true);
+    /* buttons */
+    cui_rect ap = { x0 + L->apply.x, y0 + L->apply.y, L->apply.w, L->apply.h };
+    cui_rect ds = { x0 + L->dismiss.x, y0 + L->dismiss.y, L->dismiss.w, L->dismiss.h };
+    float br = L->apply.h * 0.5f;
+    if (pal->high_contrast) {
+        cui_draw_rect_border(ui, ap, CUI_CORNERS(br), ls__c(pal->accent, a), ls__c(pal->text, a), 1.0f);
+        cui_draw_rect_border(ui, ds, CUI_CORNERS(br), ls__c(pal->surface, a), ls__c(pal->text, a), 1.0f);
+    } else {
+        cui_draw_rect(ui, ap, CUI_CORNERS(br), ls__c(pal->accent, a * (p->hover_btn == 1 ? 1.0f : 0.92f)));
+        cui_draw_rect(ui, ds, CUI_CORNERS(br), ls__c(pal->text, a * (p->hover_btn == 2 ? LS_OPACITY_PRESSED : 0.08f)));
+    }
+    float aw = ls__w(ui, fc, LS_TEXT_CONTROL * k, "Apply", 5);
+    float cx = ap.x + (ap.w - (is + 6.0f * k + aw)) * 0.5f;
+    cui_draw_icon(ui, LS_ICON_CHECK, (cui_rect){ cx, ap.y, is, ap.h }, is, ls__c(pal->accent_text, a));
+    ls__line_mid(ui, fc, LS_TEXT_CONTROL * k, cx + is + 6.0f * k, ap.y + ap.h * 0.5f, aw + 2, "Apply", 5, ls__c(pal->accent_text, a), false, false);
+    float dw2 = ls__w(ui, fc, LS_TEXT_CONTROL * k, "Dismiss", 7);
+    ls__line_mid(ui, fc, LS_TEXT_CONTROL * k, ds.x + (ds.w - dw2) * 0.5f, ds.y + ds.h * 0.5f, dw2 + 2, "Dismiss", 7, ls__c(pal->text, a), false, false);
+}
+
+/* ---- the island ---- */
+
+static float ls__label_width(cui_ctx *ui, const ls_view *view, int i, float size) {
+    const char *s = (i >= 0 && i < view->count && view->labels[i]) ? view->labels[i] : "--";
+    return cui_measure_text(ui, view->font, size, s, (int)strlen(s)).width;
 }
 
 void ls_ui_apply_settings(cui_ctx *ui, const ls_palette *palette) {
@@ -153,43 +330,48 @@ void ls_ui_apply_settings(cui_ctx *ui, const ls_palette *palette) {
     cui_set_reduced_motion(ui, palette->reduced_motion);
 }
 
-static float ls__label_width(cui_ctx *ui, const ls_view *view, int i) {
-    const char *s = (i >= 0 && i < view->count && view->labels[i]) ? view->labels[i] : "--";
-    return cui_measure_text(ui, view->font, LS_FONT_SIZE_DIP, s, (int)strlen(s)).width;
-}
-
 void ls_ui_measure(cui_ctx *ui, const ls_view *view, ls_geometry *out) {
     float widths[LS_MAX_LAYOUTS];
+    const float k = ls__k(view);
     int n = view->count > LS_MAX_LAYOUTS ? LS_MAX_LAYOUTS : view->count;
-    for (int i = 0; i < n; i++) widths[i] = ls__label_width(ui, view, i);
-    ls_compute_geometry(n, widths, out);
+    for (int i = 0; i < n; i++) widths[i] = ls__label_width(ui, view, i, LS_TEXT_LABEL * k);
+    ls_compute_geometry_ex(n, widths, k, view->show_settings, out);
 }
 
+static void ls__collapsed_for(cui_ctx *ui, const ls_view *view, int i, ls_collapsed *out) {
+    const float k = ls__k(view);
+    ls_compute_collapsed_ex(ls__label_width(ui, view, i, LS_TEXT_LABEL_IDLE * k), k, out);
+}
 
 void ls_ui_canvas_size(cui_ctx *ui, const ls_view *view, float *w, float *h) {
     ls_geometry geo;
     ls_collapsed col;
     ls_ui_measure(ui, view, &geo);
-    float widest = 0.0f;   /* any label may become the active one */
+    float widest = 0.0f, hh = 0.0f;   /* any label may become the active one */
     for (int i = 0; i < view->count && i < LS_MAX_LAYOUTS; i++) {
-        float lw = ls__label_width(ui, view, i);
-        if (lw > widest) widest = lw;
+        ls__collapsed_for(ui, view, i, &col);
+        if (col.width > widest) widest = col.width;
+        hh = col.height;
     }
-    if (view->count == 0) widest = ls__label_width(ui, view, -1);
-    ls_compute_collapsed(widest, &col);
-    *w = geo.width > col.width ? geo.width : col.width;
-    *h = geo.height > col.height ? geo.height : col.height;
+    if (view->count == 0) { ls__collapsed_for(ui, view, -1, &col); widest = col.width; hh = col.height; }
+    *w = geo.width > widest ? geo.width : widest;
+    *h = geo.height > hh ? geo.height : hh;
+    /* room for a suggestion surface, always: the window never resizes when one appears */
+    const float k = ls__k(view);
+    if (LS_NOTICE_MAX_WIDTH_DIP * k > *w) *w = LS_NOTICE_MAX_WIDTH_DIP * k;
     if (view->notice.kind != LS_NOTICE_NONE) {
         ls__nlayout L;
         ls__notice_layout(ui, view, &L);
         if (L.w > *w) *w = L.w;
         if (L.h > *h) *h = L.h;
     }
+    *w = (float)(int)(*w + 0.999f);
+    *h = (float)(int)(*h + 0.999f);
 }
 
-/* Expanded segment i, in canvas coordinates. */
+/* Open segment i (or the pill at pill_x), in canvas coordinates. */
 static ls_rectf ls__seg(const ls__paint *p, int i, float pill_x) {
-    float ex = (p->canvas_w - p->geo.width) * 0.5f;
+    float ex = ls__anchor_x(&p->view, p->canvas_w, p->geo.width);
     ls_rectf s = p->geo.segments[i];
     if (pill_x >= 0) s.x = pill_x;
     s.x += ex;
@@ -198,86 +380,26 @@ static ls_rectf ls__seg(const ls__paint *p, int i, float pill_x) {
 
 static ls_rectf ls__collapsed_pill(const ls__paint *p) {
     ls_rectf r = p->col.pill;
-    r.x += (p->canvas_w - p->col.width) * 0.5f;
+    r.x += ls__anchor_x(&p->view, p->canvas_w, p->col.width);
     return r;
-}
-
-static void ls__text_centered(cui_ctx *ui, const ls__paint *p, ls_rectf r, float ox, float oy, const char *s, cui_color c) {
-    int len = (int)strlen(s);
-    cui_text_metrics m = cui_measure_text(ui, p->view.font, LS_FONT_SIZE_DIP, s, len);
-    float tx = ox + r.x + (r.w - m.width) * 0.5f;
-    float ty = oy + r.y + (r.h - m.line_height) * 0.5f;
-    cui_draw_text(ui, p->view.font, LS_FONT_SIZE_DIP, (cui_vec2){ tx, ty }, c, s, len);
-}
-
-static void ls__line(cui_ctx *ui, cui_font f, float size, float x, float y, float w, const char *s, int n, cui_color c, bool ellipsis) {
-    char buf[700];
-    if (n > (int)sizeof buf - 4) n = (int)sizeof buf - 4;
-    memcpy(buf, s, (size_t)n);
-    if (ellipsis) { memcpy(buf + n, "\xE2\x80\xA6", 3); n += 3; }
-    float tw = ls__w(ui, f, size, buf, n);
-    float tx = ls__rtl(buf, n) ? x + w - tw : x;
-    cui_draw_text(ui, f, size, (cui_vec2){ tx, y }, c, buf, n);
-}
-
-static void ls__paint_notice(cui_ctx *ui, const ls__paint *p, float ox, float oy) {
-    const ls_palette *pal = &p->view.palette;
-    const ls_notice *nt = &p->view.notice;
-    const ls__nlayout *L = &p->nl;
-    float a = p->n <= 0.9f ? 0.0f : (p->n - 0.9f) * 10.0f;    /* content once the shape is (nearly) there */
-    if (a <= 0.0f || nt->kind == LS_NOTICE_NONE) return;
-    cui_font f = p->view.font;
-    /* anchored to the island's bottom while it finishes growing, so nothing
-     * ever sits outside its rounded shape */
-    float x0 = ox + (p->canvas_w - L->w) * 0.5f, y0 = oy + (p->island.h - L->h);
-    const float pad = LS_NOTICE_PAD_DIP;
-    if (L->result) {
-        const char *m = nt->message ? nt->message : "";
-        cui_draw_rect(ui, (cui_rect){ x0 + 16.0f, y0 + 13.0f, 8.0f, 8.0f }, CUI_CORNERS(4.0f),
-                      ls__c(nt->success ? pal->accent : pal->text, a * (nt->success ? 1.0f : 0.6f)));
-        cui_text_metrics mm = cui_measure_text(ui, f, LS__N_ORIG, m, (int)strlen(m));
-        cui_draw_text(ui, f, LS__N_ORIG, (cui_vec2){ x0 + 32.0f, y0 + (L->h - mm.line_height) * 0.5f }, ls__c(pal->text, a), m, (int)strlen(m));
-        return;
-    }
-    /* header: indicator and direction */
-    char head[32];
-    snprintf(head, sizeof head, "%s \xE2\x86\x92 %s", nt->from_label ? nt->from_label : "", nt->to_label ? nt->to_label : "");
-    cui_draw_rect(ui, (cui_rect){ x0 + pad, y0 + L->y_head + 4.0f, 7.0f, 7.0f }, CUI_CORNERS(3.5f), ls__c(pal->accent, a));
-    cui_draw_text(ui, f, LS__N_HEAD, (cui_vec2){ x0 + pad + 13.0f, y0 + L->y_head - 1.0f }, ls__c(pal->text, 0.65f * a), head, (int)strlen(head));
-    /* original, dimmed, one line */
-    const char *orig = nt->original ? nt->original : "";
-    int os[1], ol[1];
-    bool oe;
-    ls__wrap(ui, f, LS__N_ORIG, orig, (int)strlen(orig), L->w - 2 * pad, os, ol, 1, &oe);
-    ls__line(ui, f, LS__N_ORIG, x0 + pad, y0 + L->y_orig, L->w - 2 * pad, orig + os[0], ol[0], ls__c(pal->text, 0.55f * a), oe || nt->cut);
-    /* corrected, wrapped */
-    const char *corr = nt->corrected ? nt->corrected : "";
-    for (int i = 0; i < L->lines; i++)
-        ls__line(ui, f, LS__N_CORR, x0 + pad, y0 + L->y_corr + L->line_h * (float)i, L->w - 2 * pad, corr + L->line_start[i],
-                 L->line_len[i], ls__c(pal->text, a), L->ellipsis && i == L->lines - 1);
-    /* buttons */
-    cui_rect ap = { x0 + L->apply.x, y0 + L->apply.y, L->apply.w, L->apply.h };
-    cui_rect ds = { x0 + L->dismiss.x, y0 + L->dismiss.y, L->dismiss.w, L->dismiss.h };
-    cui_draw_rect(ui, ap, CUI_CORNERS(LS__N_BTN_H * 0.5f), ls__c(pal->accent, a * (p->hover_btn == 1 ? 1.0f : 0.92f)));
-    cui_draw_rect(ui, ds, CUI_CORNERS(LS__N_BTN_H * 0.5f), ls__c(pal->text, a * (p->hover_btn == 2 ? 0.16f : 0.08f)));
-    ls__line(ui, f, LS__N_BTN, ap.x + 14.0f, ap.y + 5.0f, ap.w - 28.0f, "Apply", 5, ls__c(pal->accent_text, a), false);
-    ls__line(ui, f, LS__N_BTN, ds.x + 12.0f, ds.y + 5.0f, ds.w - 24.0f, "Dismiss", 7, ls__c(pal->text, a), false);
 }
 
 static void ls__paint_island(cui_ctx *ui, cui_rect rect, void *user) {
     const ls__paint *p = *(ls__paint *const *)user;
     if (!p) return;
-    const ls_palette *pal = &p->view.palette;
-    const float t = p->t, ox = rect.x, oy = rect.y;
+    const ls_view *v = &p->view;
+    const ls_palette *pal = &v->palette;
+    const float t = p->t, ox = rect.x, oy = rect.y, k = ls__k(v);
     const ls_rectf is = p->island;
+    const float op = p->opacity;
 
     /* Glass surface hanging from the top edge: square top corners, rounded
      * lower corners. The outline's top edge sits above the canvas, so only
      * the sides and bottom show a hairline. */
     cui_rect body = { ox + is.x, oy + is.y - 1.0f, is.w, is.h + 1.0f };
     cui_corners corners = { 0.0f, 0.0f, p->radius, p->radius };
-    cui_draw_rect_border(ui, body, corners, ls__c(pal->surface, (float)pal->surface_alpha / 255.0f),
-                         ls__c(pal->border, (float)pal->border_alpha / 255.0f), 1.0f);
+    cui_draw_rect_border(ui, body, corners, ls__c(pal->surface, op),
+                         ls__c(pal->border, ((float)pal->border_alpha / 255.0f) * (pal->high_contrast ? 1.0f : op)), 1.0f);
 
     cui_push_clip(ui, (cui_rect){ ox + is.x, oy + is.y, is.w, is.h });
     if (p->n > 0.0f) ls__paint_notice(ui, p, ox, oy);
@@ -285,44 +407,48 @@ static void ls__paint_island(cui_ctx *ui, cui_rect rect, void *user) {
     const float sw = 1.0f - 2.0f * p->n;      /* switcher content fades out as the surface opens */
     ls_rectf cpill = ls__collapsed_pill(p);
     int n = p->geo.count;
-    bool known = p->view.active >= 0 && p->view.active < n;
+    bool known = v->active >= 0 && v->active < n;
+    cui_font lf = v->font;
+    float size = ls__lerp(LS_TEXT_LABEL_IDLE, LS_TEXT_LABEL, t) * k;
 
     /* Hovered inactive segment: a faint wash, only while open. */
-    if (p->hovered >= 0 && p->hovered < n && p->hovered != p->view.active && !pal->high_contrast) {
+    if (p->hovered >= 0 && p->hovered < n && p->hovered != v->active && !pal->high_contrast) {
         ls_rectf s = ls__lerp_rect(cpill, ls__seg(p, p->hovered, -1.0f), t);
-        float r = ls__lerp(cpill.h * 0.5f, LS_INNER_RADIUS_DIP, t);
-        cui_draw_rect(ui, (cui_rect){ ox + s.x, oy + s.y, s.w, s.h }, CUI_CORNERS(r), ls__c(pal->text, 0.10f * t * sw));
+        float r = ls__lerp(cpill.h * 0.5f, p->geo.inner_radius, t);
+        cui_draw_rect(ui, (cui_rect){ ox + s.x, oy + s.y, s.w, s.h }, CUI_CORNERS(r), ls__c(pal->text, LS_OPACITY_HOVER * t * sw));
     }
 
-    /* Accent pill: the collapsed pill grows into the active segment and slides between segments. */
+    /* Accent pill: the idle pill grows into the active segment and slides between segments. */
     if (p->pill_alpha > 0.0f && n > 0) {
         ls_rectf r = ls__lerp_rect(cpill, ls__seg(p, 0, p->pill_x), t);
-        float rad = ls__lerp(cpill.h * 0.5f, LS_INNER_RADIUS_DIP, t);
+        float rad = ls__lerp(cpill.h * 0.5f, p->geo.inner_radius, t);
+        /* the accent stays solid at any surface opacity: the active language must read */
         cui_draw_rect(ui, (cui_rect){ ox + r.x, oy + r.y, r.w, r.h }, CUI_CORNERS(rad), ls__c(pal->accent, p->pill_alpha * sw));
     }
 
-    /* Labels: each starts on the collapsed pill and moves to its segment.
-     * Inactive labels fade in as the island opens, so collapsed shows one. */
+    /* Labels: each starts on the idle pill and moves to its segment. Inactive
+     * labels fade in as the island opens, so idle shows one. */
     for (int i = 0; i < n; i++) {
-        const char *s = p->view.labels[i] ? p->view.labels[i] : "";
-        bool active = i == p->view.active;
+        const char *s = v->labels[i] ? v->labels[i] : "";
+        bool active = i == v->active;
         float a = active ? 1.0f : (pal->high_contrast ? (t > 0.5f ? 1.0f : 0.0f) : t * t * 0.9f);
         if (a <= 0.0f) continue;
         ls_rectf r = ls__lerp_rect(cpill, ls__seg(p, i, -1.0f), t);
-        ls__text_centered(ui, p, r, ox, oy, s, active ? ls__c(pal->accent_text, sw) : ls__c(pal->text, a * sw));
+        ls__center_text(ui, lf, size, v->cap_ratio, r, ox, oy, s, active ? ls__c(pal->accent_text, sw) : ls__c(pal->text, a * sw));
     }
-    if (!known) ls__text_centered(ui, p, cpill, ox, oy, "--", ls__c(pal->text, (1.0f - t) * sw));
-    cui_pop_clip(ui);
-}
+    if (!known) ls__center_text(ui, lf, size, v->cap_ratio, cpill, ox, oy, "--", ls__c(pal->text, (1.0f - t) * sw));
 
-/* Is (x, y) inside the island's rounded shape? */
-static bool ls__in_island(ls_rectf is, float radius, float x, float y) {
-    if (x < is.x || x >= is.x + is.w || y < is.y || y >= is.y + is.h) return false;
-    float cy = is.y + is.h - radius;
-    if (y <= cy) return true;
-    float cx = x < is.x + radius ? is.x + radius : (x > is.x + is.w - radius ? is.x + is.w - radius : x);
-    float dx = x - cx, dy = y - cy;
-    return dx * dx + dy * dy <= radius * radius;
+    /* Settings: a round button at the end of the row, only while open. */
+    if (p->geo.has_action && t > 0.5f) {
+        float a = (t - 0.5f) / 0.5f * sw;
+        ls_rectf ar = p->geo.action;
+        ar.x = is.x + is.w - (p->geo.width - p->geo.action.x);     /* rides the island's trailing edge */
+        if (p->hovered == LS__HOVER_ACTION && !pal->high_contrast)
+            cui_draw_rect(ui, (cui_rect){ ox + ar.x, oy + ar.y, ar.w, ar.h }, CUI_CORNERS(ar.h * 0.5f), ls__c(pal->text, LS_OPACITY_HOVER * a));
+        float isz = LS_ICON_DIP * k;
+        cui_draw_icon(ui, LS_ICON_SETTINGS, (cui_rect){ ox + ar.x, oy + ar.y, ar.w, ar.h }, isz, ls__c(pal->text, 0.85f * a));
+    }
+    cui_pop_clip(ui);
 }
 
 ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island, bool visible) {
@@ -330,6 +456,7 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
     memset(&res, 0, sizeof res);
     res.clicked = res.right_clicked = res.hovered = -1;
     res.wake_after = -1.0f;
+    const float k = ls__k(view);
 
     /* Paint data lives in CUI's frame arena; the canvas copies only the
      * pointer and paints at cui_end_frame, after the values below are set. */
@@ -340,7 +467,7 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
     memset(p, 0, sizeof *p);
     p->view = *view;
     ls_ui_measure(ui, view, &p->geo);
-    ls_compute_collapsed(ls__label_width(ui, view, view->active), &p->col);
+    ls__collapsed_for(ui, view, view->active, &p->col);
     float cw, ch;
     ls_ui_canvas_size(ui, view, &cw, &ch);
     p->canvas_w = cw;
@@ -357,32 +484,48 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
         island->notice_h = p->nl.h;
     }
 
-    /* The pointer is tested against the island as drawn last frame, which is
-     * also the native window region the pointer was delivered through. */
-    cui_id expand_id = cui_make_id(ui, "ls.expand");
+    /* The island as drawn last frame (also the native window region). */
     float t_prev = ls__clamp01(island->progress), n_prev = ls__clamp01(island->notice_progress);
     float bw = ls__lerp(p->col.width, p->geo.width, t_prev), bh = ls__lerp(p->col.height, p->geo.height, t_prev);
-    float br = ls__lerp(p->col.radius, LS_OUTER_RADIUS_DIP, t_prev);
+    float br = ls__lerp(p->col.radius, p->geo.radius, t_prev);
     ls_rectf cur;
     cur.w = ls__lerp(bw, island->notice_w > 0 ? island->notice_w : bw, n_prev);
     cur.h = ls__lerp(bh, island->notice_h > 0 ? island->notice_h : bh, n_prev);
-    cur.x = (cw - cur.w) * 0.5f;
+    cur.x = ls__anchor_x(view, cw, cur.w);
     cur.y = 0.0f;
-    float cur_r = ls__lerp(br, LS_OUTER_RADIUS_DIP, n_prev);
+    float cur_r = ls__lerp(br, p->geo.radius, n_prev);
+    ls_rectf idle = { ls__anchor_x(view, cw, p->col.width), 0.0f, p->col.width, p->col.height };
+
+    /* The pointer: polled by the host (works while click-through), else CUI's. */
+    float px, py;
+    bool buttons, alt = false;
+    if (view->pointer.valid) {
+        px = view->pointer.x; py = view->pointer.y;
+        buttons = view->pointer.buttons; alt = view->pointer.alt;
+    } else {
+        px = c.hovered ? mx : -1e6f; py = c.hovered ? my : -1e6f;
+        buttons = cui_mouse_down(ui, CUI_MOUSE_LEFT) || cui_mouse_down(ui, CUI_MOUSE_RIGHT) || cui_mouse_down(ui, CUI_MOUSE_MIDDLE);
+    }
     ls_island_input in;
     memset(&in, 0, sizeof in);
     in.now = cui_time(ui);
     in.visible = visible;
-    in.pointer_inside = c.hovered && ls__in_island(cur, cur_r, mx, my);
+    in.pointer_in_idle = ls_in_island_shape(idle, p->col.radius, px, py);
+    in.pointer_in_island = ls_in_island_shape(cur, cur_r, px, py);
+    in.buttons = buttons;
+    in.alt = alt;
+    in.open_request = view->open_request;
     in.progress = t_prev;
     in.suggestion = view->notice.kind == LS_NOTICE_SUGGESTION;
-    in.result = view->notice.kind == LS_NOTICE_RESULT;
+    in.feedback = view->notice.kind == LS_NOTICE_RESULT;
+    if (view->interaction_set) in.cfg = view->interaction;
+    else ls_interaction_defaults(&in.cfg);
 
     ls_island_output o = ls_island_step(island, &in);
     /* Retarget; the spring keeps its position and velocity, so a re-entry
      * during collapse reverses smoothly. */
-    float t = ls__clamp01(cui_animate_spring(ui, expand_id, has_notice ? 0.0f : o.target, LS_EXPAND_DURATION, 0.0f));
-    float n = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.notice"), has_notice ? 1.0f : 0.0f, LS_EXPAND_DURATION, 0.0f));
+    float t = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.expand"), has_notice ? 0.0f : o.target, LS_EXPAND_DURATION, 0.0f));
+    float n = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.notice"), has_notice ? 1.0f : 0.0f, LS_DURATION_SURFACE, 0.0f));
     island->progress = t;
     island->notice_progress = n;
     if (!has_notice && n <= 0.0f) island->notice_w = island->notice_h = 0.0f;
@@ -390,23 +533,30 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
 
     p->t = t;
     p->n = n;
+    float idle_op = view->idle_opacity > 0 ? view->idle_opacity : LS_OPACITY_IDLE;
+    float act_op = view->active_opacity > 0 ? view->active_opacity : LS_OPACITY_ACTIVE;
+    float open = t > n ? t : n;
+    p->opacity = view->palette.high_contrast ? 1.0f : ls__lerp(idle_op, act_op, open);
     float w0 = ls__lerp(p->col.width, p->geo.width, t), h0 = ls__lerp(p->col.height, p->geo.height, t);
-    float r0 = ls__lerp(p->col.radius, LS_OUTER_RADIUS_DIP, t);
+    float r0 = ls__lerp(p->col.radius, p->geo.radius, t);
     p->island.w = ls__lerp(w0, island->notice_w > 0 ? island->notice_w : w0, n);
     p->island.h = ls__lerp(h0, island->notice_h > 0 ? island->notice_h : h0, n);
-    p->island.x = (cw - p->island.w) * 0.5f;
+    p->island.x = ls__anchor_x(view, cw, p->island.w);
     p->island.y = 0.0f;
-    p->radius = ls__lerp(r0, LS_OUTER_RADIUS_DIP, n);
+    p->radius = ls__lerp(r0, LS_OUTER_RADIUS_DIP * k, n);
     if (p->radius > p->island.h * 0.5f) p->radius = p->island.h * 0.5f;   /* a short surface: full round ends */
 
-    /* Suggestion buttons, once the surface is open. */
-    if (has_notice && !p->nl.result && n > 0.9f && in.pointer_inside) {
-        float nx = mx - (cw - p->nl.w) * 0.5f;
-        ls_rectf A = p->nl.apply, D = p->nl.dismiss;
-        bool on_a = nx >= A.x && nx < A.x + A.w && my >= A.y && my < A.y + A.h;
-        bool on_d = nx >= D.x && nx < D.x + D.w && my >= D.y && my < D.y + D.h;
-        p->hover_btn = on_a ? 1 : on_d ? 2 : 0;
-        if (c.clicked) { res.apply = on_a; res.dismiss = on_d; }
+    /* CUI's own pointer (it gets input only while the window takes it). */
+    bool cui_inside = c.hovered && ls_in_island_shape(cur, cur_r, mx, my) && o.interactive;
+
+    /* Suggestion buttons, once the surface is open: press and release on the same button. */
+    int on_btn = 0;
+    if (has_notice && !p->nl.result && n > 0.9f && cui_inside) {
+        float nx = mx - (p->island.x + (p->island.w - p->nl.w) * 0.5f);
+        float ny = my - (p->island.h - p->nl.h);
+        on_btn = ls__in(p->nl.apply, nx, ny) ? 1 : ls__in(p->nl.dismiss, nx, ny) ? 2 : 0;
+        p->hover_btn = on_btn;
+        if (c.clicked) { res.apply = on_btn == 1; res.dismiss = on_btn == 2; }
     }
     res.notice_progress = n;
 
@@ -415,17 +565,20 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
     p->pill_x = cui_animate_spring(ui, cui_make_id(ui, "ls.pill"), target_x, LS_SWITCH_DURATION, 0.0f);
     p->pill_alpha = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.pill.alpha"), known ? 1.0f : 0.0f, LS_SWITCH_DURATION, 0.0f));
 
-    /* Segments take clicks only once the island is mostly open. */
+    /* Segments and the settings button take clicks only once the island is mostly open. */
     int hit = -1;
-    if (in.pointer_inside && t > 0.6f && n < 0.1f) {
-        float ex = (cw - p->geo.width) * 0.5f;
-        hit = ls_hit_segment(&p->geo, mx - ex, my);
+    bool on_action = false;
+    if (cui_inside && t > 0.6f && n < 0.1f) {
+        float ex = ls__anchor_x(view, cw, p->geo.width);
+        if (p->geo.has_action && ls__in(p->geo.action, mx - ex, my)) on_action = true;
+        else hit = ls_hit_segment(&p->geo, mx - ex, my);
     }
-    p->hovered = hit;
+    p->hovered = on_action ? LS__HOVER_ACTION : hit;
 
     res.hovered = hit;
-    res.pointer_inside = in.pointer_inside;
+    res.pointer_inside = in.pointer_in_island;
     res.clicked = (c.clicked && hit >= 0) ? hit : -1;
+    res.settings = c.clicked && on_action;
     /* Right click: press and release on the same segment. */
     if (cui_mouse_clicked(ui, CUI_MOUSE_RIGHT)) island->right_press = hit;
     else if (!cui_mouse_down(ui, CUI_MOUSE_RIGHT)) {
@@ -437,5 +590,8 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
     res.island = p->island;
     res.island_radius = p->radius;
     res.wake_after = o.wake_after;
+    res.interactive = o.interactive;
+    res.idle = idle;
+    res.idle_radius = p->col.radius;
     return res;
 }

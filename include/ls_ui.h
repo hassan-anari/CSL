@@ -11,6 +11,8 @@
 #include <cui/cui.h>
 
 #include "ls_logic.h"
+#include "ls_design.h"
+#include "ls_icons.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,7 +32,8 @@ typedef struct ls_palette {
 } ls_palette;
 
 /* A correction surface in the island (same visual system as the switcher). */
-typedef enum ls_notice_kind { LS_NOTICE_NONE = 0, LS_NOTICE_SUGGESTION, LS_NOTICE_RESULT } ls_notice_kind;
+typedef enum ls_notice_kind { LS_NOTICE_NONE = 0, LS_NOTICE_SUGGESTION, LS_NOTICE_RESULT /* feedback */ } ls_notice_kind;
+typedef enum ls_feedback_icon { LS_FEEDBACK_CHECK = 0, LS_FEEDBACK_WARNING, LS_FEEDBACK_UNDO } ls_feedback_icon;
 
 typedef struct ls_notice {
     ls_notice_kind kind;
@@ -38,21 +41,42 @@ typedef struct ls_notice {
     const char *original;               /* UTF-8, bounded preview */
     const char *corrected;              /* UTF-8, bounded preview */
     bool cut;                           /* previews are shortened */
-    const char *message;                /* result: "Corrected", "Layout not switched", ... */
+    const char *message;                /* feedback: "Corrected", "Layout not switched", ... (never user text) */
     bool success;
+    ls_feedback_icon icon;              /* feedback indicator */
 } ls_notice;
 
-#define LS_NOTICE_MAX_WIDTH_DIP   340.0f
-#define LS_NOTICE_MIN_WIDTH_DIP   220.0f
-#define LS_NOTICE_PAD_DIP          12.0f
+#define LS_NOTICE_MAX_WIDTH_DIP   LS_SUGGEST_MAX_W
+#define LS_NOTICE_MIN_WIDTH_DIP   LS_SUGGEST_MIN_W
+#define LS_NOTICE_PAD_DIP          14.0f
 #define LS_NOTICE_LINES             3     /* corrected text: lines shown before "…" */
 
-/* What the capsule shows this frame. */
+/* The pointer as the host polled it (GetCursorPos / GetAsyncKeyState), in
+ * canvas DIP. While the window is click-through it receives no mouse input,
+ * so this, not CUI's mouse, drives activation. !valid: use CUI's mouse (tests). */
+typedef struct ls_pointer {
+    bool valid;
+    float x, y;
+    bool buttons;           /* any mouse button held */
+    bool alt;
+} ls_pointer;
+
+/* What the island shows this frame. */
 typedef struct ls_view {
     int count;
     const char *labels[LS_MAX_LAYOUTS];   /* UTF-8 */
     int active;                           /* index of the verified active layout, -1 if unknown */
-    cui_font font;
+    cui_font font;                        /* language labels (Vazirmatn SemiBold) */
+    cui_font fonts[LS_TYPE_COUNT];        /* by role; 0 entries fall back to `font` */
+    float cap_ratio;                      /* label font cap height / em (0: center the line box) */
+    float scale;                          /* interface scale, 0.75 .. 1.5 (0 = 1) */
+    int align;                            /* island in its canvas: -1 left, 0 center, 1 right */
+    float idle_opacity, active_opacity;   /* 0 = LS_OPACITY_IDLE / LS_OPACITY_ACTIVE */
+    bool show_settings;                   /* settings button in the open island */
+    bool interaction_set;                 /* false: ls_interaction_defaults */
+    ls_interaction_config interaction;
+    ls_pointer pointer;
+    bool open_request;                    /* activation shortcut pressed since the last frame */
     ls_palette palette;
     ls_notice notice;
 } ls_view;
@@ -70,10 +94,14 @@ typedef struct ls_frame_result {
     float island_radius;  /* lower corner radius of `island` (DIP) */
     float wake_after;     /* seconds until a timed change (collapse delay), < 0 none */
     bool apply, dismiss;  /* suggestion buttons clicked this frame */
+    bool settings;        /* settings button clicked this frame */
     float notice_progress;/* 0 switcher .. 1 correction surface */
+    bool interactive;     /* the window should take input (else click-through) */
+    ls_rectf idle;        /* the idle island in the canvas (activation area) */
+    float idle_radius;
 } ls_frame_result;
 
-#define LS_SWITCH_DURATION    0.22f    /* accent pill slide */
+#define LS_SWITCH_DURATION    LS_DURATION_PILL    /* accent pill slide */
 
 /* Expanded geometry for a view, in DIP (measures labels with CUI). */
 void ls_ui_measure(cui_ctx *ui, const ls_view *view, ls_geometry *out);
