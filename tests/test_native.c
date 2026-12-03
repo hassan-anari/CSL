@@ -27,6 +27,7 @@
 static bool g_reject;
 static HWND g_edit;
 static LONG g_down, g_up, g_drag_moves;     /* --under: input that reached this window */
+static LONG g_mdown, g_mup, g_rdown, g_rup, g_dbl;
 
 static LRESULT CALLBACK target_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
@@ -38,7 +39,15 @@ static LRESULT CALLBACK target_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP: return g_down;
     case WM_APP + 1: return g_up;
     case WM_APP + 2: return g_drag_moves;
-    case WM_APP + 3: g_down = g_up = g_drag_moves = 0; return 0;
+    case WM_APP + 3: g_down = g_up = g_drag_moves = g_mdown = g_mup = g_rdown = g_rup = g_dbl = 0; return 0;
+    case WM_MBUTTONDOWN: g_mdown++; return 0;     /* middle click: closes a browser tab */
+    case WM_MBUTTONUP: g_mup++; return 0;
+    case WM_RBUTTONDOWN: g_rdown++; return 0;
+    case WM_RBUTTONUP: g_rup++; return 0;
+    case WM_LBUTTONDBLCLK: g_dbl++; g_down++; SetCapture(hwnd); return 0;
+    case WM_APP + 4: return g_mdown * 1000 + g_mup;
+    case WM_APP + 5: return g_rdown * 1000 + g_rup;
+    case WM_APP + 6: return g_dbl;
     case WM_INPUTLANGCHANGEREQUEST:
         if (g_reject) return 0;                  /* refuses every request */
         break;
@@ -69,6 +78,7 @@ static int run_target(const wchar_t *title, const wchar_t *mode) {
     wc.hInstance = inst;
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     wc.lpszClassName = TARGET_CLASS;
+    wc.style = CS_DBLCLKS;
     RegisterClassExW(&wc);
     HWND w;
     if (mode && !wcscmp(mode, L"--under")) {
@@ -1146,6 +1156,14 @@ static void mouse_button(bool down) {
     SendInput(1, &in, sizeof in);
 }
 
+static void mouse_flags(DWORD flags) {
+    INPUT in;
+    memset(&in, 0, sizeof in);
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flags;
+    SendInput(1, &in, sizeof in);
+}
+
 static LONG under_count(child *c, UINT which) { return (LONG)SendMessageW(c->hwnd, WM_APP + which, 0, 0); }
 
 static bool overlay_takes_input(HWND ov) { return (GetWindowLongPtrW(ov, GWL_EXSTYLE) & WS_EX_TRANSPARENT) == 0; }
@@ -1207,6 +1225,27 @@ TEST(island_click_through_and_intentional_activation) {
     CHECK(under_count(&c, 0) == 1 && under_count(&c, 1) == 1);
     CHECK(!overlay_takes_input(ov));
     CHECK(GetForegroundWindow() == c.hwnd);
+    mouse_move_abs(wr.left - 200, 700);
+    pump(300);
+
+    /* 1b. middle click (closes a browser tab), right click and a double click, all through the idle island */
+    SendMessageW(c.hwnd, WM_APP + 3, 0, 0);
+    mouse_move_abs(cx, cy);
+    pump(30);
+    mouse_flags(MOUSEEVENTF_MIDDLEDOWN); mouse_flags(MOUSEEVENTF_MIDDLEUP);
+    pump(100);
+    mouse_flags(MOUSEEVENTF_RIGHTDOWN); mouse_flags(MOUSEEVENTF_RIGHTUP);
+    pump(100);
+    mouse_flags(MOUSEEVENTF_LEFTDOWN); mouse_flags(MOUSEEVENTF_LEFTUP);
+    pump(20);
+    mouse_flags(MOUSEEVENTF_LEFTDOWN); mouse_flags(MOUSEEVENTF_LEFTUP);
+    pump(200);
+    LONG mid_c = under_count(&c, 4), right_c = under_count(&c, 5), dbl_c = under_count(&c, 6);
+    printf("    through the idle island: middle %ld down / %ld up, right %ld / %ld, double click %ld, left %ld down / %ld up\n",
+           mid_c / 1000, mid_c % 1000, right_c / 1000, right_c % 1000, dbl_c, under_count(&c, 0), under_count(&c, 1));
+    CHECK(mid_c == 1001 && right_c == 1001);
+    CHECK(dbl_c == 1 && under_count(&c, 0) == 2 && under_count(&c, 1) == 2);
+    CHECK(!overlay_takes_input(ov));
     mouse_move_abs(wr.left - 200, 700);
     pump(300);
 
