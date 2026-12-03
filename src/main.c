@@ -93,6 +93,7 @@ static struct {
     ls_rectf last_idle, last_island;
     float last_idle_r, last_island_r;
     ls_island_state last_state;
+    bool btn_latch;             /* a press seen by polling, not yet given to a frame */
 
     ls_layout_list layouts;
     int active;                 /* index into layouts, from Windows; -1 unknown */
@@ -144,6 +145,25 @@ static void ls__update_monitor(HWND foreground) {
     g.dpi = dpi;
 }
 
+/* Mouse buttons from polling alone (no hook): held now (high bit), or pressed
+ * and released since the last poll (low bit). A quick click lasts less than
+ * one polling interval, so the low bit is what lets a click during the hover
+ * dwell cancel the activation. A press seen by a poll is latched until the
+ * next frame consumes it, so polling and drawing never lose it between them. */
+static bool ls__buttons_poll(void) {
+    SHORT l = GetAsyncKeyState(VK_LBUTTON), r = GetAsyncKeyState(VK_RBUTTON), m = GetAsyncKeyState(VK_MBUTTON);
+    bool held = ((l | r | m) & 0x8000) != 0;
+    if (((l | r | m) & 0x0001) != 0 || held) g.btn_latch = true;
+    return held;
+}
+
+static bool ls__buttons_take(void) {
+    bool held = ls__buttons_poll();
+    bool any = held || g.btn_latch;
+    g.btn_latch = false;
+    return any;
+}
+
 /* The pointer in canvas DIP, read now (GetCursorPos / GetAsyncKeyState):
  * used only to decide intentional activation, never stored. */
 static ls_pointer ls__pointer(void) {
@@ -158,7 +178,7 @@ static ls_pointer ls__pointer(void) {
     } else {
         p.x = p.y = -1e6f;
     }
-    p.buttons = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000;
+    p.buttons = ls__buttons_take();
     p.alt = g.interaction.method == LS_ACTIVATE_ALT && (GetAsyncKeyState(VK_MENU) & 0x8000);
     return p;
 }
@@ -275,7 +295,14 @@ static void ls__render(void) {
  * nothing; nothing about the pointer is kept or reported. */
 static void ls__pointer_tick(void) {
     if (!g.want_visible || !g.ov.visible) return;
-    ls_pointer p = ls__pointer();
+    POINT pt;
+    float sc = ls__scale();
+    ls_pointer p;
+    memset(&p, 0, sizeof p);
+    if (GetCursorPos(&pt)) { p.x = (float)(pt.x - g.ov.x) / sc; p.y = (float)(pt.y - g.ov.y) / sc; }
+    else p.x = p.y = -1e6f;
+    p.buttons = ls__buttons_poll() || g.btn_latch;
+    p.alt = g.interaction.method == LS_ACTIVATE_ALT && (GetAsyncKeyState(VK_MENU) & 0x8000);
     bool in_idle = ls_in_island_shape(g.last_idle, g.last_idle_r, p.x, p.y);
     bool in_island = ls_in_island_shape(g.last_island, g.last_island_r, p.x, p.y);
     float m = LS_POINTER_NEAR_DIP;
@@ -283,6 +310,7 @@ static void ls__pointer_tick(void) {
     bool is_near = p.x >= zone.x && p.x < zone.x + zone.w && p.y >= zone.y && p.y < zone.y + zone.h;
     bool changed = in_idle != g.ptr_in_idle || in_island != g.ptr_in_island ||
                    (is_near && (p.buttons != g.ptr_buttons || p.alt != g.ptr_alt));
+    if (!is_near) g.btn_latch = false;          /* a click far away never affects a later visit */
     if (changed && !g.anim_timer) ls__render();
     UINT want = (is_near || g.last_state != LS_ISLAND_IDLE) ? LS_POINTER_NEAR_MS : LS_POINTER_FAR_MS;
     if (want != g.pointer_ms) { g.pointer_ms = want; SetTimer(g.tray, LS_TIMER_POINTER, want, NULL); }
