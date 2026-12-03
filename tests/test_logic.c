@@ -573,7 +573,8 @@ TEST(settings_ini_malformed_and_unknown) {
     /* a very long line is skipped, not overflowed */
     static char longline[2000];
     memset(longline, 'a', sizeof longline - 1);
-    ls_settings_from_ini(&g, longline, strlen(longline));
+    longline[sizeof longline - 1] = 0;
+    ls_settings_from_ini(&g, longline, sizeof longline - 1);
 }
 
 TEST(quiet_mode) {
