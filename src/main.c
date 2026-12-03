@@ -780,14 +780,15 @@ static void ls__set_island_shown(bool show) {
 }
 
 static void ls__platform_text(void) {
-    typedef LONG(WINAPI * rtl_fn)(OSVERSIONINFOW *);
-    OSVERSIONINFOW v;
+    typedef LONG(WINAPI * rtl_fn)(OSVERSIONINFOEXW *);
+    OSVERSIONINFOEXW v;
     memset(&v, 0, sizeof v);
     v.dwOSVersionInfoSize = sizeof v;
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     rtl_fn rtl = nt ? (rtl_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
     if (rtl && rtl(&v) == 0)
-        snprintf(g.platform, sizeof g.platform, "Windows %s (build %lu), x64", v.dwBuildNumber >= 22000 ? "11" : "10", v.dwBuildNumber);
+        snprintf(g.platform, sizeof g.platform, "Windows %s (build %lu), x64",
+                 v.wProductType != VER_NT_WORKSTATION ? "Server" : v.dwBuildNumber >= 22000 ? "11" : "10", v.dwBuildNumber);
     else
         snprintf(g.platform, sizeof g.platform, "Windows, x64");
 }
@@ -875,6 +876,12 @@ static void ls__open_settings(void) {
         g.fg_exe[0] = 0;
         g.fg_support = LS_APP_UNKNOWN;
         wchar_t exe[64] = L"";
+        if (!g.last_app_pid) {                       /* no switch seen yet: the application in front now */
+            DWORD pid = 0;
+            HWND fg = GetForegroundWindow();
+            if (fg) GetWindowThreadProcessId(fg, &pid);
+            if (pid && pid != g.pid) g.last_app_pid = pid;
+        }
         if (g.last_app_pid) ls_process_exe(g.last_app_pid, exe, 64);
         if (exe[0]) WideCharToMultiByte(CP_UTF8, 0, exe, -1, g.fg_exe, (int)sizeof g.fg_exe, NULL, NULL);
         ls_editor e;

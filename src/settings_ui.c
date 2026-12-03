@@ -654,7 +654,9 @@ void ls_settings_frame(cui_ctx *ui, const ls_settings_info *info, ls_settings_st
                     cui_box(ui, .width = CUI_PX(3), .height = CUI_PX(16), .radius = 1.5f,
                             .bg = st->page == i ? CUI_COLOR_ACCENT : CUI_TRANSPARENT) {}
                     cui_box(ui, .width = CUI_FILL) {
-                        if (cui_nav_item(ui, LS_PAGE_NAMES[i], .icon = icons[i], .selected = st->page == i, .group = "pages")) st->page = i;
+                        /* each item its own group: the selection moves at once, no highlight is left behind */
+                        static const char *groups[LS_PAGE_COUNT] = { "p0", "p1", "p2", "p3", "p4", "p5", "p6" };
+                        if (cui_nav_item(ui, LS_PAGE_NAMES[i], .icon = icons[i], .selected = st->page == i, .group = groups[i])) st->page = i;
                     }
                 }
                 cui_pop_id(ui);
