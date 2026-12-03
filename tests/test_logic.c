@@ -585,7 +585,7 @@ TEST(quiet_mode) {
     CHECK(!ls_quiet_expire(&s, 999));
     CHECK(ls_quiet_expire(&s, 1000) && s.quiet == LS_QUIET_OFF && !ls_quiet_active(&s, 1000));
     s.quiet = LS_QUIET_MANUAL;
-    CHECK(ls_quiet_active(&s, 1e12) && !ls_quiet_expire(&s, 1e12));
+    CHECK(ls_quiet_active(&s, (int64_t)1000000000000LL) && !ls_quiet_expire(&s, (int64_t)1000000000000LL));
 }
 
 TEST(contrast_text_choice) {

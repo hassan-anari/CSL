@@ -1678,7 +1678,7 @@ TEST(settings_store_first_run_malformed_and_applied) {
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &two, sizeof two);
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
-    char text[16384];
+    static char text[16384];
     DWORD len = 0;
     if (launch_app(&pi)) {
         CHECK(wait_overlay(&pi) != NULL);
@@ -1711,7 +1711,7 @@ TEST(settings_store_first_run_malformed_and_applied) {
     ls_settings_defaults(&st);
     st.scale_pct = 150;
     st.position = LS_POS_TOP_LEFT;
-    char ini[8192];
+    static char ini[8192];
     ls_settings_to_ini(&st, ini, sizeof ini);
     CHECK(ini_write_text(ini));
     if (launch_app(&pi)) {
@@ -1828,7 +1828,7 @@ TEST(settings_window_from_the_island_and_shortcut) {
         pump(500);
         CHECK(!IsWindowVisible(ov));
         pump(800);                                                    /* debounced save */
-        char text[16384];
+        static char text[16384];
         DWORD len = 0;
         CHECK(ini_read(text, sizeof text, &len) && strstr(text, "show_island=0") != NULL);
         send_hotkey('H');
