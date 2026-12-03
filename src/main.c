@@ -38,6 +38,7 @@
 #define LS_TIMER_SMART     4          /* smart correction: typing pause */
 #define LS_TIMER_NOTICE    5          /* result surface: back to the switcher */
 #define LS_TIMER_EXPIRE    6          /* a suggestion nobody acted on */
+#define LS_TIMER_SETTLE    7          /* after a correction: the caret is checked once more */
 #define LS_SMART_PAUSE_MS  700
 #define LS_RESULT_MS       1600
 #define LS_SUGGEST_EXPIRE_MS 12000
@@ -337,6 +338,8 @@ static void ls__show_suggestion(void) {
 
 /* Text and layout are separate outcomes: success is only both verified. */
 static void ls__fix_result_layout(bool switched) {
+    ls_fix_settle_caret(&g.fix);                      /* the layout change must not leave a selection */
+    SetTimer(g.tray, LS_TIMER_SETTLE, 150, NULL);
     char msg[64];
     if (switched) snprintf(msg, sizeof msg, "Corrected \xC2\xB7 %s", ls__lang_label(g.fix.to));
     else snprintf(msg, sizeof msg, "Text corrected; layout not switched");
@@ -599,6 +602,9 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ls__smart_tick();
         } else if (wp == LS_TIMER_NOTICE) {
             ls__clear_notice();
+        } else if (wp == LS_TIMER_SETTLE) {
+            KillTimer(hwnd, LS_TIMER_SETTLE);
+            ls_fix_settle_caret(&g.fix);
         } else if (wp == LS_TIMER_EXPIRE) {
             if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss();
             KillTimer(hwnd, LS_TIMER_EXPIRE);

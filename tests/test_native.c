@@ -1167,11 +1167,24 @@ static void sel_of(child *c, int *s, int *e) {
  * the class exists here, RichEditD2DPT (the control of Windows 11 Notepad). */
 static void continuation_in(const wchar_t *mode, const char *name, HWND ov) {
     child c;
-    if (!start_child_mode(&c, L"LangSwitch target K", mode)) { printf("    %-14s NOT RUN (class not available)\n", name); g_not_run++; return; }
+    if (!start_child_mode(&c, L"LangSwitch target K", mode)) {
+        DWORD code = 0;
+        if (c.pi.hProcess) GetExitCodeProcess(c.pi.hProcess, &code);
+        printf("    %-14s NOT RUN (the control class could not be created here, exit %lu)\n", name, (unsigned long)code);
+        g_not_run++; stop_child(&c); return;
+    }
     pump(200);
     if (!make_foreground(c.hwnd)) { printf("    %-14s NOT RUN (no foreground)\n", name); g_not_run++; stop_child(&c); return; }
     wchar_t buf[512];
     int s, e;
+    {   /* the same transaction in this process, for its reason when it declines */
+        ls_kb_enumerate(&g_list);
+        edit_set(&c, L"hello sghl", 6, 10);
+        ls_fix_manual(&g_fx, LS_LANG_FA, &g_list, g_en);
+        printf("    %-14s probe: kind %d editable %d rich %d, state %d, reason %s\n", name, (int)g_fx.ed.kind, (int)g_fx.ed.editable,
+               (int)g_fx.ed.rich, (int)g_fx.state, g_fx.reason ? g_fx.reason : "-");
+        SecureZeroMemory(&g_fx, sizeof g_fx);
+    }
     /* EN -> FA by the shortcut, then Persian typing */
     ls_kb_request(c.hwnd, g_en);
     wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);

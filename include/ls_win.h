@@ -289,6 +289,8 @@ typedef struct ls_fix {
     ls_confidence confidence;
     ls_replace_status text;                 /* outcome of the replacement */
     uint32_t fingerprint;                   /* smart: identifies the span for dismissal */
+    int final_caret;                        /* applied: the collapsed caret after the correction */
+    bool separator;                         /* applied: one space was added after the span */
 } ls_fix;
 
 /* Manual: the selection of the focused control, to `target` (LS_LANG_NONE:
@@ -301,6 +303,11 @@ ls_replace_status ls_fix_apply(ls_fix *f);
 /* Instant Undo of the last correction; *restore_layout gets the layout to go back to. */
 bool ls_fix_undo(HKL *restore_layout, const char **reason);
 void ls_fix_forget_undo(void);
+/* Adds one separator space after a correction made at a typing boundary (default on). */
+void ls_fix_set_trailing_space(bool on);
+/* After the layout switch: the caret must still be a collapsed caret at
+ * final_caret; a selection of exactly the corrected span is collapsed again. */
+void ls_fix_settle_caret(const ls_fix *f);
 ls_lang ls_fix_layout_lang(const ls_layout *l);
 
 /* ======================================================================

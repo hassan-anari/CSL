@@ -12,6 +12,7 @@
  * written to disk or logged.
  */
 #include "ls_win.h"
+#include <ctype.h>
 
 #include <string.h>
 #include <wchar.h>
@@ -190,31 +191,85 @@ static void ls__remember(const ls_fix *f) {
     U.at = GetTickCount64();
 }
 
-/* Applies a READY or PREVIEW (confirmed) correction once. */
+static bool g_trailing_space = true;
+void ls_fix_set_trailing_space(bool on) { g_trailing_space = on; }
+
+static bool ls__is_punct(wchar_t ch) {
+    return (ch < 128 && ispunct((int)ch)) || ch == 0x060C || ch == 0x061B || ch == 0x061F || ch == 0x06D4 ||
+           ch == 0x00AB || ch == 0x00BB || ch == 0x2026;
+}
+static bool ls__is_space(wchar_t ch) { return ch == L' ' || ch == L'\t' || ch == 0x00A0; }
+static bool ls__is_eol(wchar_t ch) { return ch == 0 || ch == L'\r' || ch == L'\n'; }
+
+/* What follows the span decides the separator: at the end of a line, one space
+ * is added; one existing space before the end of the line is reused (the caret
+ * goes after it); before punctuation or more text, nothing. */
+typedef enum { LS_SEP_NONE, LS_SEP_ADD, LS_SEP_REUSE } ls_sep;
+static ls_sep ls__separator(const ls_fix *f, int span_end) {
+    if (!g_trailing_space || f->clen <= 0) return LS_SEP_NONE;
+    wchar_t last = f->corrected[f->clen - 1];
+    if (ls__is_space(last) || ls__is_punct(last) || last == L'\r' || last == L'\n') return LS_SEP_NONE;
+    wchar_t next[3] = { 0, 0, 0 };
+    if (!ls_editor_read_at(&f->ed, span_end, 1, next)) next[0] = 0;          /* past the end: end of text */
+    else if (!ls_editor_read_at(&f->ed, span_end, 2, next)) next[1] = 0;
+    if (ls__is_eol(next[0])) return LS_SEP_ADD;
+    if (ls__is_space(next[0]) && ls__is_eol(next[1])) return LS_SEP_REUSE;
+    return LS_SEP_NONE;
+}
+
+/* Applies a READY or PREVIEW (confirmed) correction once. The result is one
+ * EM_REPLACESEL (the corrected text and, at a typing boundary, its separator),
+ * so the editor's own undo and Instant Undo each see a single step. Afterwards
+ * the selection is collapsed explicitly at the logical end, so the next
+ * keystroke appends instead of replacing. */
 ls_replace_status ls_fix_apply(ls_fix *f) {
     if (f->state != LS_FIX_READY && f->state != LS_FIX_PREVIEW) return LS_REPLACE_FAILED;
     f->state = LS_FIX_APPLIED;                          /* never twice, whatever happens next */
     static ls_selection expect;                         /* one UI thread: kept off the stack */
     expect = f->sel;
+    int keep_after = 0;                                 /* smart: characters typed after the span, kept */
     if (f->smart) {
         /* the span must still hold exactly the text the suggestion was built from */
         static wchar_t now[LS_SEL_MAX + 1];
         if (!ls_editor_same_target(&f->ed) || !ls_editor_read_at(&f->ed, f->span_start, f->olen, now) ||
             memcmp(now, f->original, (size_t)f->olen * sizeof(wchar_t)) != 0) { f->text = LS_REPLACE_TARGET_CHANGED; return f->text; }
-        int caret_from_end = f->caret - (f->span_start + f->olen);
+        /* the caret goes back after what was typed behind the span, only when it is still where it was */
+        static ls_selection cur;
+        if (ls_editor_get_selection(&f->ed, &cur) && cur.start == f->caret && cur.end == f->caret)
+            keep_after = f->caret - (f->span_start + f->olen);
+        if (keep_after < 0) keep_after = 0;
         if (!ls_editor_select(&f->ed, f->span_start, f->span_start + f->olen) || !ls_editor_get_selection(&f->ed, &expect)) {
             f->text = LS_REPLACE_TARGET_CHANGED; return f->text;
         }
-        f->text = ls_editor_replace(&f->ed, &expect, f->corrected, f->clen);
-        if (f->text == LS_REPLACE_OK && caret_from_end > 0) {
-            int c = f->span_start + f->clen + caret_from_end;
-            ls_editor_select(&f->ed, c, c);              /* the caret goes back where the user left it */
-        }
-    } else {
-        f->text = ls_editor_replace(&f->ed, &expect, f->corrected, f->clen);
     }
+    ls_sep sep = keep_after > 0 ? LS_SEP_NONE : ls__separator(f, f->span_start + f->olen);
+    if (sep == LS_SEP_ADD && f->clen < LS_SEL_MAX) {
+        f->corrected[f->clen++] = L' ';
+        f->separator = true;
+    }
+    f->text = ls_editor_replace(&f->ed, &expect, f->corrected, f->clen);
+    if (f->text != LS_REPLACE_OK) {
+        if (f->separator) { f->clen--; f->separator = false; }
+        return f->text;
+    }
+    int caret = f->span_start + f->clen;
+    if (keep_after > 0) caret += keep_after;
+    else if (sep == LS_SEP_REUSE) caret += 1;
+    f->final_caret = caret;
+    /* an explicit collapsed selection: editors and text services see a plain caret */
+    if (!ls_editor_select(&f->ed, caret, caret)) f->text = LS_REPLACE_UNVERIFIED;
     if (f->text == LS_REPLACE_OK) ls__remember(f);
     return f->text;
+}
+
+void ls_fix_settle_caret(const ls_fix *f) {
+    if (f->state != LS_FIX_APPLIED || f->text != LS_REPLACE_OK || !ls_editor_same_target(&f->ed)) return;
+    static ls_selection now;
+    if (!ls_editor_get_selection(&f->ed, &now)) return;
+    if (now.start == now.end) return;                                   /* a caret: fine */
+    /* the corrected span (or it and its separator) selected again: collapse it */
+    int s = f->span_start, e = f->span_start + f->clen;
+    if (now.start == s && (now.end == e || now.end == f->final_caret)) ls_editor_select(&f->ed, f->final_caret, f->final_caret);
 }
 
 /* Restores the last correction if its span is still exactly what we wrote. */
