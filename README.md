@@ -24,6 +24,27 @@ default blue accent, dark theme, four layouts enabled):
 - One portable `LangSwitch.exe`, statically linked against the C runtime. No installer.
 - Supported: Windows 11 x64 (Windows 10 1903+ x64 is expected to work but is not tested).
 
+### Screenshots
+
+Captured from the real executable on the CI runner (`tests/test_native.c`): the open island with
+the settings button ([settings icon](docs/images/app-settings-icon.png)), 150% interface scale at
+Top Left ([scale 150](docs/images/app-scale-150-top-left.png)), mixed-language suggestion
+([mixed](docs/images/app-suggestion-mixed.png)), classic Notepad corrected
+([Notepad](docs/images/app-notepad-corrected.png)), and every settings page:
+[General](docs/images/settings-page-general.png), [Appearance](docs/images/settings-page-appearance.png),
+[Behavior](docs/images/settings-page-behavior.png), [Correction](docs/images/settings-page-correction.png),
+[Shortcuts](docs/images/settings-page-shortcuts.png), [Applications](docs/images/settings-page-applications.png),
+[About](docs/images/settings-page-about.png).
+
+Drawn by the same island and settings code through CUI's software renderer (`tests/test_ui.c`):
+[light theme](docs/images/island-light-expanded.png), [high contrast](docs/images/island-high-contrast.png),
+[green accent](docs/images/island-idle-green-accent.png), interface scale
+[75%](docs/images/island-scale-75-expanded.png) / [100%](docs/images/island-scale-100.png) /
+[150%](docs/images/island-scale-150-expanded.png), feedback [corrected](docs/images/island-feedback.png) and
+[undone](docs/images/island-feedback-undo.png), a [long Persian suggestion](docs/images/island-suggestion-long.png),
+and settings in light: [General](docs/images/settings-general-light.png),
+[Appearance](docs/images/settings-appearance-light.png), [Shortcuts](docs/images/settings-shortcuts-light.png).
+
 ### Download
 
 Every CI run on the `feature/langswitch` branch uploads the artifact **LangSwitch-Windows-x64**
