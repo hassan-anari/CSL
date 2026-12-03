@@ -145,6 +145,8 @@ void ls_overlay_set_tooltips(ls_overlay *o, const ls_layout_list *list, const ls
 
 #define LS_WM_TRAY      (WM_APP + 1)
 #define LS_WM_SHOW      (WM_APP + 2)   /* another instance asks this one to show */
+#define LS_WM_SETTINGS      (WM_APP + 3)  /* open the settings window (also used by the tests) */
+#define LS_WM_SETTINGS_PAGE (WM_APP + 4)  /* wParam: page to show (tests: screenshots of every page) */
 
 enum {
     LS_CMD_TOGGLE = 1001, LS_CMD_STARTUP = 1002, LS_CMD_EXIT = 1003,
@@ -261,6 +263,73 @@ bool ls_prefs_is_excluded(const ls_prefs *p, const wchar_t *exe);
 void ls_prefs_toggle_excluded(ls_prefs *p, const wchar_t *exe);
 /* The executable file name (lower case) of a process, "" when unknown. */
 void ls_process_exe(DWORD pid, wchar_t *out, int cap);
+
+/* ======================================================================
+ * settings_win.c: the settings store and the settings window
+ * ====================================================================== */
+
+#include "ls_settings.h"
+#include "ls_settings_ui.h"
+#include <cui/cui_render.h>
+
+/* Embedded resources (resources/langswitch.rc) */
+#define LS_RES_FONT_FIRST  10         /* Vazirmatn Regular, Medium, SemiBold, Bold: 10..13 */
+#define LS_RES_ICONS       14         /* Hugeicons subset */
+const void *ls_resource_data(int id, DWORD *size);
+
+typedef enum ls_store_origin {
+    LS_STORE_NEW = 0,       /* no settings yet: defaults (or the previous version's choices, see migrated) */
+    LS_STORE_LOADED,        /* settings.ini read */
+    LS_STORE_MALFORMED      /* settings.ini unreadable or not CSL's: defaults, the file is replaced on the next save */
+} ls_store_origin;
+
+/* %LOCALAPPDATA%\CSL\settings.ini */
+bool ls_store_path(wchar_t *out, size_t cap);
+/* Loads and validates (never fails: defaults where anything is missing or
+ * wrong). A first run takes the previous version's smart mode and paused
+ * applications from HKCU\Software\LangSwitch; a locked Automatic becomes
+ * Suggestions. *migrated tells whether that happened. */
+ls_store_origin ls_store_load(ls_settings *s, bool auto_allowed, bool *migrated);
+/* Writes the whole file to a temporary file, flushes it and replaces
+ * settings.ini in one step (MoveFileEx, write-through), so an interruption
+ * leaves either the old or the new file. */
+bool ls_store_save(const ls_settings *s);
+/* The correction engine's view of the settings. */
+void ls_prefs_from_settings(const ls_settings *s, bool smart_active, ls_prefs *p);
+
+typedef void (*ls_settings_info_fn)(ls_settings_info *info, void *user);
+typedef void (*ls_settings_result_fn)(const ls_settings_result *r, void *user);
+
+typedef struct ls_settings_window {
+    HWND hwnd;
+    HINSTANCE inst;
+    cui_ctx *ui;
+    cui_sw_renderer *sw;
+    HDC mem_dc;
+    HBITMAP dib;
+    HGDIOBJ old_bitmap;
+    void *bits;
+    int w, h;
+    UINT dpi;
+    bool tracking, timer, recording;
+    LARGE_INTEGER qpf, last;
+    ls_settings_state st;
+    ls_settings *settings;
+    ls_settings_info_fn info_fn;
+    ls_settings_result_fn result_fn;
+    void *user;
+} ls_settings_window;
+
+#define LS_SETTINGS_CLASS L"CSL.Settings"
+
+/* Opens the window, or brings the open one forward (one instance). */
+bool ls_settings_window_open(ls_settings_window *w, HINSTANCE inst, ls_settings *s, ls_settings_info_fn info,
+                             ls_settings_result_fn result, void *user);
+/* Redraws after the settings changed elsewhere (tray, shortcut, reset). */
+void ls_settings_window_refresh(ls_settings_window *w);
+void ls_settings_window_show_page(ls_settings_window *w, int page);
+void ls_settings_window_close(ls_settings_window *w);
+static inline bool ls_settings_window_is_open(const ls_settings_window *w) { return w->hwnd != NULL; }
 
 /* ======================================================================
  * fixer.c: correction transactions and Instant Undo

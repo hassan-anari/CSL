@@ -30,6 +30,10 @@ ICONS = [  # (CSL role, Hugeicons name)
     ("HIDDEN", "ViewOffIcon"), ("STARTUP", "PowerIcon"), ("WARNING", "Alert02Icon"), ("CHEVRON_DOWN", "ArrowDown01Icon"),
     ("CHEVRON_RIGHT", "ArrowRight01Icon"), ("SEARCH", "Search01Icon"), ("ADD", "Add01Icon"), ("REMOVE", "Remove01Icon"),
     ("EXTERNAL_LINK", "LinkSquare02Icon"), ("MAGIC", "MagicWand01Icon"), ("TRANSLATE", "TranslateIcon"), ("PAUSE", "PauseIcon"),
+    ("CHEVRON_LEFT", "ArrowLeft01Icon"), ("CHEVRON_UP", "ArrowUp01Icon"), ("UNFOLD", "UnfoldMoreIcon"),
+    ("CIRCLE_CHECK", "CheckmarkCircle02Icon"), ("CIRCLE_X", "CancelCircleIcon"), ("CIRCLE_ALERT", "AlertCircleIcon"),
+    ("DELETE", "Delete02Icon"), ("MORE", "MoreHorizontalIcon"), ("ARROW_UP", "ArrowUp02Icon"), ("ARROW_DOWN", "ArrowDown02Icon"),
+    ("SUN", "Sun03Icon"), ("MOON", "Moon02Icon"), ("MONITOR", "ComputerIcon"), ("CLOCK", "Clock01Icon"),
 ]
 GRID, UPM = 24.0, 960
 S = UPM / GRID
@@ -77,13 +81,27 @@ def icon_outline(js):
     out.simplify(fix_winding=True)
     return out
 
+# CUI's own components draw icons by the codepoints in cui/cui_icons.h (its
+# Lucide font). The same codepoints map to the Hugeicons glyphs here, so every
+# icon CSL shows, including the ones inside CUI components, is a Hugeicon.
+CUI_ALIASES = {
+    0xE06C: "CHECK", 0xE1B2: "CLOSE", 0xE13D: "ADD", 0xE11C: "REMOVE", 0xE06D: "CHEVRON_DOWN", 0xE070: "CHEVRON_UP",
+    0xE06E: "CHEVRON_LEFT", 0xE06F: "CHEVRON_RIGHT", 0xE211: "UNFOLD", 0xE151: "SEARCH", 0xE18E: "DELETE",
+    0xE0F9: "INFO", 0xE077: "CIRCLE_ALERT", 0xE193: "WARNING", 0xE226: "CIRCLE_CHECK", 0xE084: "CIRCLE_X",
+    0xE0B6: "MORE", 0xE04A: "ARROW_UP", 0xE042: "ARROW_DOWN",
+}
+
 def main():
     pkg = sys.argv[1]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     fb = FontBuilder(UPM, isTTF=True)
     names = [".notdef"] + [r.lower() for r, _ in ICONS]
     fb.setupGlyphOrder(names)
-    fb.setupCharacterMap({0xE000 + i: names[i + 1] for i in range(len(ICONS))})
+    cmap = {0xE000 + i: names[i + 1] for i in range(len(ICONS))}
+    for cp, role in CUI_ALIASES.items():
+        assert cp not in cmap, hex(cp)
+        cmap[cp] = role.lower()
+    fb.setupCharacterMap(cmap)
     glyphs = {".notdef": TTGlyphPen(None).glyph()}
     for role, name in ICONS:
         js = open(os.path.join(pkg, "dist", "esm", name + ".js"), encoding="utf-8").read()

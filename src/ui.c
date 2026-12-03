@@ -356,9 +356,13 @@ void ls_ui_canvas_size(cui_ctx *ui, const ls_view *view, float *w, float *h) {
     if (view->count == 0) { ls__collapsed_for(ui, view, -1, &col); widest = col.width; hh = col.height; }
     *w = geo.width > widest ? geo.width : widest;
     *h = geo.height > hh ? geo.height : hh;
+    if (view->preview) {                       /* a picture of one state: just that island */
+        if (view->preview_t < 0.5f) { *w = widest; *h = hh; }
+        else { *w = geo.width; *h = geo.height; }
+    }
     /* room for a suggestion surface, always: the window never resizes when one appears */
     const float k = ls__k(view);
-    if (LS_NOTICE_MAX_WIDTH_DIP * k > *w) *w = LS_NOTICE_MAX_WIDTH_DIP * k;
+    if (!view->preview && LS_NOTICE_MAX_WIDTH_DIP * k > *w) *w = LS_NOTICE_MAX_WIDTH_DIP * k;
     if (view->notice.kind != LS_NOTICE_NONE) {
         ls__nlayout L;
         ls__notice_layout(ui, view, &L);
@@ -521,11 +525,24 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
     if (view->interaction_set) in.cfg = view->interaction;
     else ls_interaction_defaults(&in.cfg);
 
-    ls_island_output o = ls_island_step(island, &in);
-    /* Retarget; the spring keeps its position and velocity, so a re-entry
-     * during collapse reverses smoothly. */
-    float t = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.expand"), has_notice ? 0.0f : o.target, LS_EXPAND_DURATION, 0.0f));
-    float n = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.notice"), has_notice ? 1.0f : 0.0f, LS_DURATION_SURFACE, 0.0f));
+    ls_island_output o;
+    float dur = view->anim_duration > 0.0f ? view->anim_duration : LS_EXPAND_DURATION;
+    float t;
+    if (view->preview) {
+        /* a picture of the island: no pointer, no timers, no input */
+        memset(&o, 0, sizeof o);
+        o.state = view->preview_t >= 0.5f ? LS_ISLAND_INTERACTIVE : LS_ISLAND_IDLE;
+        o.wake_after = -1.0f;
+        t = ls__clamp01(view->preview_t);
+        in.pointer_in_island = false;
+        c.clicked = c.hovered = false;
+    } else {
+        o = ls_island_step(island, &in);
+        /* Retarget; the spring keeps its position and velocity, so a re-entry
+         * during collapse reverses smoothly. */
+        t = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.expand"), has_notice ? 0.0f : o.target, dur, 0.0f));
+    }
+    float n = view->preview ? 0.0f : ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.notice"), has_notice ? 1.0f : 0.0f, LS_DURATION_SURFACE, 0.0f));
     island->progress = t;
     island->notice_progress = n;
     if (!has_notice && n <= 0.0f) island->notice_w = island->notice_h = 0.0f;
@@ -562,8 +579,9 @@ ls_frame_result ls_ui_frame(cui_ctx *ui, const ls_view *view, ls_island *island,
 
     bool known = view->active >= 0 && view->active < p->geo.count;
     float target_x = known ? p->geo.segments[view->active].x : (p->geo.count ? p->geo.segments[0].x : 0.0f);
-    p->pill_x = cui_animate_spring(ui, cui_make_id(ui, "ls.pill"), target_x, LS_SWITCH_DURATION, 0.0f);
-    p->pill_alpha = ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.pill.alpha"), known ? 1.0f : 0.0f, LS_SWITCH_DURATION, 0.0f));
+    p->pill_x = view->preview ? target_x : cui_animate_spring(ui, cui_make_id(ui, "ls.pill"), target_x, LS_SWITCH_DURATION, 0.0f);
+    p->pill_alpha = view->preview ? (known ? 1.0f : 0.0f)
+                                  : ls__clamp01(cui_animate_spring(ui, cui_make_id(ui, "ls.pill.alpha"), known ? 1.0f : 0.0f, LS_SWITCH_DURATION, 0.0f));
 
     /* Segments and the settings button take clicks only once the island is mostly open. */
     int hit = -1;

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <wtsapi32.h>
 #include <string.h>
+#include <time.h>
 
 #define LS_TRAY_CLASS      L"LangSwitch.Tray"
 #define LS_MUTEX_NAME      L"Local\\LangSwitch.SingleInstance.9b0f3c2e"
@@ -43,18 +44,22 @@
 #define LS_POINTER_NEAR_MS 30         /* pointer near the island, or the island not idle */
 #define LS_POINTER_FAR_MS  120        /* pointer far away: position only, no rendering */
 #define LS_POINTER_NEAR_DIP 48.0f
-#define LS_SMART_PAUSE_MS  700
 #define LS_RESULT_MS       ((UINT)(LS_FEEDBACK_SECONDS * 1000))
 #define LS_SUGGEST_EXPIRE_MS 12000
-#define LS_HOTKEY_FIX      1          /* Ctrl+Alt+Space: correct the selection */
-#define LS_HOTKEY_UNDO     2          /* Ctrl+Alt+Backspace: undo the last correction */
-#define LS_HOTKEY_ISLAND   3          /* Ctrl+Alt+I: open the island (Keyboard Shortcut Only, or any time) */
-#define LS_HOTKEY_ACCEPT   4          /* Ctrl+Alt+Enter: apply the suggestion (registered only while one is shown) */
-#define LS_HOTKEY_DISMISS  5          /* Ctrl+Alt+Escape: dismiss it (likewise) */
+#define LS_TIMER_SAVE      9          /* settings: debounced save */
+#define LS_TIMER_QUIET     10         /* Quiet Mode: a timed pause ends */
+#define LS_SAVE_MS         500
+#define LS_QUIET_CHECK_MS  15000
+/* Global shortcuts: hotkey id = LS_HOTKEY_BASE + ls_shortcut_action. Accept and
+ * Dismiss are registered only while a suggestion is shown. */
+#define LS_HOTKEY_BASE     100
 
-/* Embedded resources (resources/langswitch.rc) */
-#define LS_RES_FONT_FIRST  10         /* Vazirmatn Regular, Medium, SemiBold, Bold: 10..13 */
-#define LS_RES_ICONS       14         /* Hugeicons subset */
+#ifndef LS_VERSION
+#define LS_VERSION "0.5.0"
+#endif
+#ifndef LS_COMMIT
+#define LS_COMMIT "local"
+#endif
 
 /* Automatic smart correction stays locked until the independent accuracy
  * evaluation (docs/accuracy-report.md) meets its acceptance targets. */
@@ -87,7 +92,20 @@ static struct {
     ls_interaction_config interaction;
     bool interactive;           /* the overlay takes input (else WS_EX_TRANSPARENT) */
     bool open_request;          /* activation shortcut pressed */
-    bool hotkey_island, hotkey_accept, hotkey_dismiss;
+    bool hotkey_accept, hotkey_dismiss;
+
+    /* settings */
+    ls_settings settings;
+    ls_settings_window win;
+    bool hk_ok[LS_SC_COUNT];            /* registered now */
+    ls_hotkey hk_reg[LS_SC_COUNT];      /* what is registered under each id */
+    char hk_problem[LS_SC_COUNT][96];
+    bool hotkeys_paused;                /* a shortcut is being recorded */
+    char startup_error[128];
+    char fg_exe[LS_SET_APP_LEN];
+    ls_app_support fg_support;
+    char quiet_text[16];
+    char platform[64];
     UINT pointer_ms;            /* current polling interval */
     bool ptr_in_idle, ptr_in_island, ptr_buttons, ptr_alt, ptr_near;
     ls_rectf last_idle, last_island;
@@ -119,7 +137,6 @@ static struct {
     ls_notice notice;
     char notice_msg[64];
     HWINEVENTHOOK text_hook, focus_hook;
-    bool hotkey_fix, hotkey_undo;
     uint32_t dismissed[8];
     int dismissed_next;
     DWORD last_app_pid;         /* foreground application other than LangSwitch */
@@ -192,7 +209,11 @@ static ls_view ls__view(void) {
     v.font = g.font;
     memcpy(v.fonts, g.fonts, sizeof g.fonts);
     v.cap_ratio = g.cap_ratio;
-    v.scale = 1.0f;
+    v.scale = (float)g.settings.scale_pct / 100.0f;
+    v.idle_opacity = (float)g.settings.idle_opacity / 100.0f;
+    v.active_opacity = (float)g.settings.active_opacity / 100.0f;
+    v.align = g.settings.position == LS_POS_TOP_LEFT ? -1 : g.settings.position == LS_POS_TOP_RIGHT ? 1 : 0;
+    v.anim_duration = (float)g.settings.anim_ms / 1000.0f;
     v.show_settings = true;
     v.interaction_set = true;
     v.interaction = g.interaction;
@@ -205,6 +226,7 @@ static ls_view ls__view(void) {
 
 static void ls__request_switch(int index);
 static void ls__open_settings(void);
+static void ls__settings_changed(bool save);
 static void ls__fix_from_segment(int index);
 static void ls__fix_apply_pending(void);
 static void ls__fix_dismiss(void);
@@ -263,7 +285,7 @@ static void ls__render(void) {
         int rh = (int)(res.island.h * scale + 0.5f);
         ls_overlay_set_region(&g.ov, rx, 0, rw, rh, (int)(res.island_radius * scale + 0.5f));
         int x, y;
-        ls_place(g.work, g.ov.w, scale, &x, &y);
+        ls_place_ex(g.work, g.ov.w, scale, (ls_position)g.settings.position, &x, &y);
         ls_overlay_present(&g.ov, x, y, 255);
         if (!g.ov.visible) ls_overlay_show(&g.ov, true);
         /* the region and pixels are in place: now the input ownership follows */
@@ -317,9 +339,6 @@ static void ls__pointer_tick(void) {
     g.ptr_near = is_near;
 }
 
-/* The settings button (Phase 05 opens the settings window here). */
-static void ls__open_settings(void) {
-}
 
 /* Re-reads the layout list; returns true when it changed. */
 static bool ls__refresh_layouts(void) {
@@ -418,21 +437,25 @@ static void ls__verify_tick(void) {
 
 static const char *ls__lang_label(ls_lang l) { return l == LS_LANG_FA ? "FA" : l == LS_LANG_EN ? "EN" : "?"; }
 
+static void ls__clear_notice_quiet(void);
 static void ls__suggest_keys(bool on) {
     /* Ctrl+Alt+Enter / Ctrl+Alt+Escape exist only while a suggestion is shown,
      * so they never take those combinations from other applications otherwise */
-    if (on && !g.hotkey_accept) {
-        g.hotkey_accept = RegisterHotKey(g.tray, LS_HOTKEY_ACCEPT, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_RETURN) != 0;
-        g.hotkey_dismiss = RegisterHotKey(g.tray, LS_HOTKEY_DISMISS, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_ESCAPE) != 0;
-    } else if (!on && g.hotkey_accept) {
-        UnregisterHotKey(g.tray, LS_HOTKEY_ACCEPT);
-        if (g.hotkey_dismiss) UnregisterHotKey(g.tray, LS_HOTKEY_DISMISS);
+    if (g.hotkeys_paused) on = false;
+    if (on && !g.hotkey_accept && !g.hotkey_dismiss) {
+        ls_hotkey a = g.settings.shortcuts[LS_SC_ACCEPT], d = g.settings.shortcuts[LS_SC_DISMISS];
+        g.hotkey_accept = a.vk && RegisterHotKey(g.tray, LS_HOTKEY_BASE + LS_SC_ACCEPT, a.mods | MOD_NOREPEAT, a.vk) != 0;
+        g.hotkey_dismiss = d.vk && RegisterHotKey(g.tray, LS_HOTKEY_BASE + LS_SC_DISMISS, d.mods | MOD_NOREPEAT, d.vk) != 0;
+    } else if (!on) {
+        if (g.hotkey_accept) UnregisterHotKey(g.tray, LS_HOTKEY_BASE + LS_SC_ACCEPT);
+        if (g.hotkey_dismiss) UnregisterHotKey(g.tray, LS_HOTKEY_BASE + LS_SC_DISMISS);
         g.hotkey_accept = g.hotkey_dismiss = false;
     }
 }
 
 static void ls__show_feedback(const char *msg, bool ok, ls_feedback_icon icon) {
     ls__suggest_keys(false);
+    if (ok && !g.settings.feedback) { ls__clear_notice_quiet(); return; }   /* problems are always shown */
     snprintf(g.notice_msg, sizeof g.notice_msg, "%s", msg);
     memset(&g.notice, 0, sizeof g.notice);
     g.notice.kind = LS_NOTICE_RESULT;
@@ -445,6 +468,14 @@ static void ls__show_feedback(const char *msg, bool ok, ls_feedback_icon icon) {
 }
 
 static void ls__show_result(const char *msg, bool ok) { ls__show_feedback(msg, ok, ok ? LS_FEEDBACK_CHECK : LS_FEEDBACK_WARNING); }
+
+static void ls__clear_notice_quiet(void) {
+    if (g.notice.kind == LS_NOTICE_NONE) return;
+    memset(&g.notice, 0, sizeof g.notice);
+    KillTimer(g.tray, LS_TIMER_NOTICE);
+    KillTimer(g.tray, LS_TIMER_EXPIRE);
+    ls__render();
+}
 
 static void ls__clear_notice(void) {
     ls__suggest_keys(false);
@@ -549,7 +580,7 @@ static bool ls__dismissed(uint32_t fp) {
 /* Smart: after a typing pause, look at the text before the caret. */
 static void ls__smart_tick(void) {
     KillTimer(g.tray, LS_TIMER_SMART);
-    if (g.prefs.smart == LS_SMART_OFF || !g.want_visible) return;
+    if (g.prefs.smart == LS_SMART_OFF || !g.want_visible || (ls_settings_window_is_open(&g.win) && GetForegroundWindow() == g.win.hwnd)) return;
     if (g.notice.kind == LS_NOTICE_SUGGESTION && !g.fix.smart) return;   /* a manual preview waits for the user */
     ls_kb_target t = ls_kb_query();
     if (!t.valid || t.process == g.pid) return;
@@ -581,7 +612,7 @@ static void CALLBACK ls__on_text_event(HWINEVENTHOOK hook, DWORD event, HWND hwn
     memset(&gi, 0, sizeof gi);
     gi.cbSize = sizeof gi;
     if (!fg || !GetGUIThreadInfo(GetWindowThreadProcessId(fg, NULL), &gi) || gi.hwndFocus != hwnd) return;
-    SetTimer(g.tray, LS_TIMER_SMART, LS_SMART_PAUSE_MS, NULL);       /* debounce: restart the pause */
+    SetTimer(g.tray, LS_TIMER_SMART, (UINT)g.settings.suggest_delay_ms, NULL);   /* debounce: restart the pause */
 }
 
 /* Observation exists only while smart correction is on. */
@@ -627,10 +658,233 @@ static void ls__set_visible(bool visible) {
     }
 }
 
+/* The island's colors: the system appearance with the chosen theme. High
+ * contrast always wins; animations follow Windows and the CSL switch. */
+static ls_palette ls__palette_for(int theme) {
+    ls_appearance a = g.appearance;
+    if (theme == LS_THEME_LIGHT) a.dark = false;
+    else if (theme == LS_THEME_DARK) a.dark = true;
+    ls_palette p = ls_appearance_palette(&a);
+    p.reduced_motion = g.appearance.reduced_motion || !g.settings.animations;
+    return p;
+}
+
 static void ls__reload_appearance(void) {
     ls_appearance_read(&g.appearance);
-    g.palette = ls_appearance_palette(&g.appearance);
+    g.palette = ls__palette_for(g.settings.theme);
     ls__render();
+    ls_settings_window_refresh(&g.win);
+}
+
+/* ---- settings ---- */
+
+static bool ls__permanent(int a) { return a != LS_SC_ACCEPT && a != LS_SC_DISMISS; }
+
+static void ls__hk_problem(int a, bool ok) {
+    if (ok) { g.hk_problem[a][0] = 0; return; }
+    char k[48];
+    snprintf(g.hk_problem[a], sizeof g.hk_problem[a], "%s is in use by another application. Choose another shortcut.",
+             ls_hotkey_format(g.settings.shortcuts[a], k, sizeof k));
+}
+
+static void ls__unregister_shortcuts(void) {
+    for (int a = 0; a < LS_SC_COUNT; a++)
+        if (ls__permanent(a) && g.hk_ok[a]) { UnregisterHotKey(g.tray, LS_HOTKEY_BASE + a); g.hk_ok[a] = false; }
+}
+
+/* Registers every permanent shortcut (MOD_NOREPEAT); an unavailable one is
+ * reported on the Shortcuts page, never silently dropped. */
+static void ls__register_shortcuts(void) {
+    for (int a = 0; a < LS_SC_COUNT; a++) {
+        if (!ls__permanent(a)) continue;
+        if (g.hk_ok[a]) { UnregisterHotKey(g.tray, LS_HOTKEY_BASE + a); g.hk_ok[a] = false; }
+        ls_hotkey k = g.settings.shortcuts[a];
+        g.hk_ok[a] = k.vk && RegisterHotKey(g.tray, LS_HOTKEY_BASE + a, k.mods | MOD_NOREPEAT, k.vk) != 0;
+        g.hk_reg[a] = k;
+        ls__hk_problem(a, g.hk_ok[a]);
+    }
+}
+
+/* Applies a new shortcut only once Windows accepted it; otherwise the previous
+ * one stays registered and in the settings. */
+static bool ls__set_shortcut(int a, ls_hotkey k, char *err, size_t cap) {
+    if (a < 0 || a >= LS_SC_COUNT) return false;
+    ls_shortcut_error e = ls_shortcut_check(&g.settings, (ls_shortcut_action)a, k);
+    if (e != LS_SC_OK) { snprintf(err, cap, "%s", ls_shortcut_error_text(e)); return false; }
+    if (ls_hotkey_equal(g.settings.shortcuts[a], k) && (!ls__permanent(a) || g.hk_ok[a])) return true;
+    int id = LS_HOTKEY_BASE + a;
+    if (ls__permanent(a)) {
+        bool had = g.hk_ok[a];
+        if (had) UnregisterHotKey(g.tray, id);
+        if (!g.hotkeys_paused && !RegisterHotKey(g.tray, id, k.mods | MOD_NOREPEAT, k.vk)) {
+            if (had) g.hk_ok[a] = RegisterHotKey(g.tray, id, g.hk_reg[a].mods | MOD_NOREPEAT, g.hk_reg[a].vk) != 0;
+            char t[48];
+            snprintf(err, cap, "%s is in use by another application.", ls_hotkey_format(k, t, sizeof t));
+            return false;
+        }
+        g.hk_ok[a] = !g.hotkeys_paused;
+        g.hk_reg[a] = k;
+        if (g.hotkeys_paused) UnregisterHotKey(g.tray, id);
+    } else {
+        /* registered only while a suggestion is shown: check that Windows would accept it now */
+        bool active = a == LS_SC_ACCEPT ? g.hotkey_accept : g.hotkey_dismiss;
+        if (!active) {
+            if (!RegisterHotKey(g.tray, id, k.mods | MOD_NOREPEAT, k.vk)) {
+                char t[48];
+                snprintf(err, cap, "%s is in use by another application.", ls_hotkey_format(k, t, sizeof t));
+                return false;
+            }
+            UnregisterHotKey(g.tray, id);
+        }
+    }
+    g.settings.shortcuts[a] = k;
+    g.hk_problem[a][0] = 0;
+    return true;
+}
+
+static void ls__pause_shortcuts(bool pause) {
+    if (pause == g.hotkeys_paused) return;
+    g.hotkeys_paused = pause;
+    if (pause) { ls__unregister_shortcuts(); ls__suggest_keys(false); }
+    else { ls__register_shortcuts(); if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__suggest_keys(true); }
+}
+
+static bool ls__smart_active(void) {
+    return g.settings.smart_mode != 0 && g.settings.show_island && !ls_quiet_active(&g.settings, (int64_t)time(NULL));
+}
+
+/* Everything that follows from the settings, applied at once; save=true
+ * schedules a debounced save. */
+static void ls__settings_changed(bool save) {
+    g.interaction.method = (ls_activation)g.settings.activation;
+    g.interaction.hover_delay = (float)g.settings.hover_delay_ms / 1000.0f;
+    g.interaction.collapse_delay = (float)g.settings.collapse_delay_ms / 1000.0f;
+    g.interaction.click_through = g.settings.click_through;
+    g.interaction.drag_protection = g.settings.drag_protection;
+    g.palette = ls__palette_for(g.settings.theme);
+    ls_fix_set_trailing_space(g.settings.trailing_space);
+    ls_prefs_from_settings(&g.settings, ls__smart_active(), &g.prefs);
+    ls__smart_apply_mode();
+    if (g.settings.quiet == LS_QUIET_UNTIL) SetTimer(g.tray, LS_TIMER_QUIET, LS_QUIET_CHECK_MS, NULL);
+    else KillTimer(g.tray, LS_TIMER_QUIET);
+    if (g.settings.show_island != g.want_visible) ls__set_visible(g.settings.show_island);
+    else ls__render();
+    if (save) SetTimer(g.tray, LS_TIMER_SAVE, LS_SAVE_MS, NULL);
+}
+
+static void ls__set_island_shown(bool show) {
+    g.settings.show_island = show;
+    if (!show && g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss();   /* nothing invisible is suggested */
+    ls__settings_changed(true);
+    ls_settings_window_refresh(&g.win);
+}
+
+static void ls__platform_text(void) {
+    typedef LONG(WINAPI * rtl_fn)(OSVERSIONINFOW *);
+    OSVERSIONINFOW v;
+    memset(&v, 0, sizeof v);
+    v.dwOSVersionInfoSize = sizeof v;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    rtl_fn rtl = nt ? (rtl_fn)(void *)GetProcAddress(nt, "RtlGetVersion") : NULL;
+    if (rtl && rtl(&v) == 0)
+        snprintf(g.platform, sizeof g.platform, "Windows %s (build %lu), x64", v.dwBuildNumber >= 22000 ? "11" : "10", v.dwBuildNumber);
+    else
+        snprintf(g.platform, sizeof g.platform, "Windows, x64");
+}
+
+static void ls__settings_info(ls_settings_info *info, void *user) {
+    (void)user;
+    static const char *labels[LS_MAX_LAYOUTS];
+    memcpy(info->fonts, g.fonts, sizeof g.fonts);
+    info->cap_ratio = g.cap_ratio;
+    info->palette = ls__palette_for(g.settings.theme);
+    info->dark = g.settings.theme == LS_THEME_DARK || (g.settings.theme == LS_THEME_SYSTEM && g.appearance.dark);
+    if (g.appearance.high_contrast) info->dark = !(ls_luminance(info->palette.surface) > 0.5f);
+    info->system_reduced_motion = g.appearance.reduced_motion;
+    info->startup_enabled = ls_startup_enabled();
+    info->startup_error = g.startup_error[0] ? g.startup_error : NULL;
+    info->label_count = g.layouts.count;
+    for (int i = 0; i < g.layouts.count && i < LS_MAX_LAYOUTS; i++) labels[i] = g.layouts.items[i].label;
+    memcpy((void *)info->labels, labels, sizeof labels);
+    info->active = g.active;
+    info->auto_allowed = g_auto_gate;
+    info->foreground_app = g.fg_exe[0] ? g.fg_exe : NULL;
+    info->foreground_support = g.fg_support;
+    for (int a = 0; a < LS_SC_COUNT; a++) info->shortcut_problem[a] = g.hk_problem[a][0] ? g.hk_problem[a] : NULL;
+    if (g.settings.quiet == LS_QUIET_UNTIL) {
+        time_t t = (time_t)g.settings.quiet_until;
+        struct tm lt;
+        if (localtime_s(&lt, &t) == 0) strftime(g.quiet_text, sizeof g.quiet_text, "%H:%M", &lt);
+        else snprintf(g.quiet_text, sizeof g.quiet_text, "later");
+        info->quiet_until_text = g.quiet_text;
+    }
+    info->version = LS_VERSION;
+    info->commit = LS_COMMIT;
+    info->platform = g.platform;
+}
+
+static void ls__settings_result(const ls_settings_result *r, void *user) {
+    (void)user;
+    ls__pause_shortcuts(r->recording && ls_settings_window_is_open(&g.win));
+    bool changed = r->changed;
+    if (r->startup_request) {
+        g.startup_error[0] = 0;
+        if (!ls_startup_set(r->startup_value) || ls_startup_enabled() != r->startup_value)
+            snprintf(g.startup_error, sizeof g.startup_error, "Windows did not accept the change. Start with Windows is %s.",
+                     ls_startup_enabled() ? "on" : "off");
+    }
+    if (r->shortcut_action >= 0) {
+        char err[96] = "";
+        if (ls__set_shortcut(r->shortcut_action, r->shortcut_value, err, sizeof err)) changed = true;
+        else snprintf(g.win.st.shortcut_error[r->shortcut_action], sizeof g.win.st.shortcut_error[0], "%s", err);
+    }
+    if (r->shortcuts_reset_all) {
+        ls__unregister_shortcuts();
+        for (int a = 0; a < LS_SC_COUNT; a++) { g.settings.shortcuts[a] = ls_settings_default_shortcut((ls_shortcut_action)a); g.win.st.shortcut_error[a][0] = 0; }
+        if (!g.hotkeys_paused) ls__register_shortcuts();
+        changed = true;
+    }
+    if (r->quiet_request >= 0) {
+        int64_t now = (int64_t)time(NULL);
+        g.settings.quiet = r->quiet_request == 0 ? LS_QUIET_OFF : r->quiet_request == 3 ? LS_QUIET_MANUAL : LS_QUIET_UNTIL;
+        g.settings.quiet_until = r->quiet_request == 1 ? now + 15 * 60 : r->quiet_request == 2 ? now + 60 * 60 : 0;
+        changed = true;
+    }
+    if (r->reset) {
+        ls__unregister_shortcuts();
+        ls_settings_defaults(&g.settings);
+        ls_settings_validate(&g.settings, g_auto_gate);
+        g.startup_error[0] = 0;
+        if (ls_startup_enabled()) ls_startup_set(false);
+        if (!g.hotkeys_paused) ls__register_shortcuts();
+        for (int a = 0; a < LS_SC_COUNT; a++) g.win.st.shortcut_error[a][0] = 0;
+        changed = true;
+    }
+    if (r->open_url) ShellExecuteW(NULL, L"open", L"" LS_REPOSITORY_URL, NULL, NULL, SW_SHOWNORMAL);
+    if (changed) {
+        ls_settings_validate(&g.settings, g_auto_gate);
+        ls__settings_changed(true);
+    }
+}
+
+/* The settings button and its shortcut. Settings is an ordinary window: it
+ * takes focus because the user asked for it. */
+static void ls__open_settings(void) {
+    if (!ls_settings_window_is_open(&g.win)) {
+        /* what the Applications page reports: the application the user came from */
+        g.fg_exe[0] = 0;
+        g.fg_support = LS_APP_UNKNOWN;
+        wchar_t exe[64] = L"";
+        if (g.last_app_pid) ls_process_exe(g.last_app_pid, exe, 64);
+        if (exe[0]) WideCharToMultiByte(CP_UTF8, 0, exe, -1, g.fg_exe, (int)sizeof g.fg_exe, NULL, NULL);
+        ls_editor e;
+        if (ls_editor_probe(&e) && e.pid == g.last_app_pid)
+            g.fg_support = (e.kind == LS_EDITOR_WIN32_EDIT && e.can_observe && !e.password) ? LS_APP_SUPPORTED : LS_APP_UNSUPPORTED;
+        else if (g.fg_exe[0])
+            g.fg_support = LS_APP_UNSUPPORTED;
+    }
+    if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss();         /* nothing stale while settings is open */
+    ls_settings_window_open(&g.win, g.inst, &g.settings, ls__settings_info, ls__settings_result, NULL);
 }
 
 /* ---- window procedures ---- */
@@ -677,36 +931,21 @@ static LRESULT CALLBACK ls__overlay_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void ls__tray_command(int cmd, const wchar_t *app) {
+static void ls__set_island_shown(bool show);
+
+static void ls__tray_command(int cmd) {
     switch (cmd) {
-    case LS_CMD_TOGGLE: ls__set_visible(!g.want_visible); break;
-    case LS_CMD_STARTUP: ls_startup_set(!ls_startup_enabled()); break;
-    case LS_CMD_SMART_OFF: g.prefs.smart = LS_SMART_OFF; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
-    case LS_CMD_SMART_SUGGEST: g.prefs.smart = LS_SMART_SUGGEST; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); break;
-    case LS_CMD_SMART_AUTO:
-        if (g_auto_gate) { g.prefs.smart = LS_SMART_AUTO; ls_prefs_save(&g.prefs); ls__smart_apply_mode(); }
-        break;
-    case LS_CMD_PAUSE_APP: if (app && app[0]) { ls_prefs_toggle_excluded(&g.prefs, app); ls_prefs_save(&g.prefs); } break;
+    case LS_CMD_TOGGLE: ls__set_island_shown(!g.settings.show_island); break;
     case LS_CMD_EXIT: DestroyWindow(g.tray); break;
     }
 }
 
+/* Lifecycle only: everything else lives in the settings window. */
 static void ls__tray_menu(HWND hwnd) {
-    wchar_t app[64] = L"";
-    if (g.last_app_pid) ls_process_exe(g.last_app_pid, app, 64);
-    wchar_t note[96] = L"";
-    if (!g.hotkey_fix || !g.hotkey_undo)
-        swprintf(note, 96, L"%ls in use by another app", !g.hotkey_fix ? L"Ctrl+Alt+Space" : L"Ctrl+Alt+Backspace");
     ls_tray_state st;
     memset(&st, 0, sizeof st);
-    st.overlay_visible = g.want_visible;
-    st.startup_enabled = ls_startup_enabled();
-    st.smart_mode = (int)g.prefs.smart;
-    st.auto_available = g_auto_gate;
-    st.app = app;
-    st.app_paused = ls_prefs_is_excluded(&g.prefs, app);
-    st.note = note;
-    ls__tray_command(ls_tray_menu(hwnd, &st), app);
+    st.overlay_visible = g.settings.show_island;
+    ls__tray_command(ls_tray_menu(hwnd, &st));
 }
 
 static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -719,7 +958,7 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         switch (LOWORD(lp)) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            ls__set_visible(!g.want_visible);
+            ls__set_island_shown(!g.settings.show_island);
             break;
         case WM_CONTEXTMENU:
             ls__tray_menu(hwnd);
@@ -727,7 +966,13 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case LS_WM_SHOW:
-        ls__set_visible(true);
+        ls__set_island_shown(true);
+        return 0;
+    case LS_WM_SETTINGS:
+        ls__open_settings();
+        return 0;
+    case LS_WM_SETTINGS_PAGE:
+        ls_settings_window_show_page(&g.win, (int)wp);
         return 0;
     case WM_TIMER:
         if (wp == LS_TIMER_POLL) {
@@ -741,6 +986,11 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ls__smart_tick();
         } else if (wp == LS_TIMER_NOTICE) {
             ls__clear_notice();
+        } else if (wp == LS_TIMER_SAVE) {
+            KillTimer(hwnd, LS_TIMER_SAVE);
+            ls_store_save(&g.settings);
+        } else if (wp == LS_TIMER_QUIET) {
+            if (ls_quiet_expire(&g.settings, (int64_t)time(NULL))) { KillTimer(hwnd, LS_TIMER_QUIET); ls__settings_changed(true); }
         } else if (wp == LS_TIMER_POINTER) {
             ls__pointer_tick();
         } else if (wp == LS_TIMER_SETTLE) {
@@ -752,11 +1002,16 @@ static LRESULT CALLBACK ls__tray_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_HOTKEY:
-        if (wp == LS_HOTKEY_FIX) ls__fix_start(LS_LANG_NONE);
-        else if (wp == LS_HOTKEY_UNDO) ls__undo();
-        else if (wp == LS_HOTKEY_ISLAND) { if (g.want_visible) { g.open_request = true; ls__render(); } }
-        else if (wp == LS_HOTKEY_ACCEPT) { if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_apply_pending(); }
-        else if (wp == LS_HOTKEY_DISMISS) { if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss(); }
+        switch ((int)wp - LS_HOTKEY_BASE) {
+        case LS_SC_MANUAL: ls__fix_start(LS_LANG_NONE); break;
+        case LS_SC_UNDO: ls__undo(); break;
+        case LS_SC_OPEN_ISLAND: if (g.want_visible) { g.open_request = true; ls__render(); } break;
+        case LS_SC_ACCEPT: if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_apply_pending(); break;
+        case LS_SC_DISMISS: if (g.notice.kind == LS_NOTICE_SUGGESTION) ls__fix_dismiss(); break;
+        case LS_SC_SETTINGS: ls__open_settings(); break;
+        case LS_SC_VISIBILITY: ls__set_island_shown(!g.settings.show_island); break;
+        default: break;
+        }
         return 0;
     case WM_WTSSESSION_CHANGE:
         if (wp == WTS_SESSION_LOCK) { ls_fix_forget_undo(); if (g.fix.smart) ls__fix_dismiss(); }
@@ -811,24 +1066,18 @@ static void CALLBACK ls__on_foreground(HWINEVENTHOOK hook, DWORD event, HWND hwn
 
 /* Embedded fonts (RCDATA): Vazirmatn by role and the Hugeicons subset. The
  * data lives in the executable's image, so CUI keeps no copy. */
-static const void *ls__resource(int id, DWORD *size) {
-    HRSRC r = FindResourceW(g.inst, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
-    HGLOBAL h = r ? LoadResource(g.inst, r) : NULL;
-    *size = r ? SizeofResource(g.inst, r) : 0;
-    return h ? LockResource(h) : NULL;
-}
 
 static bool ls__load_fonts(void) {
     for (int i = 0; i < LS_TYPE_COUNT; i++) {
         DWORD n = 0;
-        const void *d = ls__resource(LS_RES_FONT_FIRST + i, &n);
+        const void *d = ls_resource_data(LS_RES_FONT_FIRST + i, &n);
         if (!d || !n) return false;
         g.fonts[i] = cui_font_load_memory(g.ui, d, n, false);
         if (g.fonts[i] < 0) return false;
         if (i == LS_TYPE_LABEL) g.cap_ratio = ls_font_cap_ratio(d, n);
     }
     DWORD n = 0;
-    const void *d = ls__resource(LS_RES_ICONS, &n);
+    const void *d = ls_resource_data(LS_RES_ICONS, &n);
     cui_font icons = d ? cui_font_load_memory(g.ui, d, n, false) : -1;
     if (icons < 0) return false;
     g.font = g.fonts[LS_TYPE_LABEL];
@@ -873,8 +1122,6 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
 
     ls_appearance_init();
     ls_appearance_read(&g.appearance);
-    g.palette = ls_appearance_palette(&g.appearance);
-
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc;
@@ -895,15 +1142,13 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     g.fg_hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, ls__on_foreground, 0, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-    ls_prefs_load(&g.prefs);
-    if (g.prefs.smart == LS_SMART_AUTO && !g_auto_gate) g.prefs.smart = LS_SMART_SUGGEST;
-    ls__smart_apply_mode();
-    g.hotkey_fix = RegisterHotKey(g.tray, LS_HOTKEY_FIX, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE) != 0;
-    g.hotkey_undo = RegisterHotKey(g.tray, LS_HOTKEY_UNDO, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_BACK) != 0;
-    g.hotkey_island = RegisterHotKey(g.tray, LS_HOTKEY_ISLAND, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'I') != 0;
+    bool migrated = false;
+    ls_store_origin origin = ls_store_load(&g.settings, g_auto_gate, &migrated);
+    if (origin != LS_STORE_LOADED) ls_store_save(&g.settings);   /* first run, migration or a repaired file */
+    ls__platform_text();
+    ls__register_shortcuts();
     WTSRegisterSessionNotification(g.tray, NOTIFY_FOR_THIS_SESSION);
-
-    ls__set_visible(true);
+    ls__settings_changed(false);
 
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
@@ -915,9 +1160,11 @@ int WINAPI wWinMain(_In_ HINSTANCE inst, _In_opt_ HINSTANCE prev, _In_ PWSTR cmd
     if (g.fg_hook) UnhookWinEvent(g.fg_hook);
     if (g.text_hook) UnhookWinEvent(g.text_hook);
     if (g.focus_hook) UnhookWinEvent(g.focus_hook);
-    UnregisterHotKey(g.tray, LS_HOTKEY_FIX);
-    UnregisterHotKey(g.tray, LS_HOTKEY_UNDO);
-    UnregisterHotKey(g.tray, LS_HOTKEY_ISLAND);
+    ls_settings_window_close(&g.win);
+    KillTimer(g.tray, LS_TIMER_SAVE);
+    KillTimer(g.tray, LS_TIMER_QUIET);
+    ls_store_save(&g.settings);
+    ls__unregister_shortcuts();
     ls__suggest_keys(false);
     WTSUnRegisterSessionNotification(g.tray);
     KillTimer(g.tray, LS_TIMER_POINTER);

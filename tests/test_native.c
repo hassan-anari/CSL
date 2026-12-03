@@ -974,13 +974,63 @@ static bool island_box(HWND ov, RECT *screen) {
     return true;
 }
 
+
+/* ---- settings.ini for a test run (%LOCALAPPDATA%\CSL\settings.ini) ---- */
+
+static char g_ini_backup[16384];
+static DWORD g_ini_backup_len;
+static bool g_ini_had;
+
+static bool ini_read(char *buf, DWORD cap, DWORD *len) {
+    wchar_t path[MAX_PATH * 2];
+    *len = 0;
+    if (!ls_store_path(path, MAX_PATH * 2)) return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool ok = ReadFile(f, buf, cap - 1, len, NULL) != 0;
+    CloseHandle(f);
+    buf[*len] = 0;
+    return ok;
+}
+
+static bool ini_write_text(const char *text) {
+    wchar_t path[MAX_PATH * 2], dir[MAX_PATH * 2];
+    if (!ls_store_path(path, MAX_PATH * 2)) return false;
+    wcscpy(dir, path);
+    *wcsrchr(dir, L'\\') = 0;
+    CreateDirectoryW(dir, NULL);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0, n = (DWORD)strlen(text);
+    bool ok = WriteFile(f, text, n, &w, NULL) && w == n;
+    CloseHandle(f);
+    return ok;
+}
+
+static void ini_backup(void) { g_ini_had = ini_read(g_ini_backup, sizeof g_ini_backup, &g_ini_backup_len); }
+
+static void ini_restore(void) {
+    wchar_t path[MAX_PATH * 2];
+    if (!ls_store_path(path, MAX_PATH * 2)) return;
+    if (g_ini_had) ini_write_text(g_ini_backup);
+    else DeleteFileW(path);
+}
+
+/* Writes a settings file: the defaults with smart correction set as given. */
+static void ini_with_smart(int mode) {
+    ls_settings st;
+    ls_settings_defaults(&st);
+    st.smart_mode = mode;
+    char text[8192];
+    ls_settings_to_ini(&st, text, sizeof text);
+    ini_write_text(text);
+}
+
 TEST(real_app_correction) {
     if (!g_app) { NOT_RUN("real_app_correction", "LangSwitch.exe path not given"); return; }
-    /* Smart correction on (Suggestions), as the tray menu would set it; restored afterwards. */
-    DWORD old = 0, bytes = sizeof old;
-    bool had = RegGetValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", RRF_RT_REG_DWORD, NULL, &old, &bytes) == ERROR_SUCCESS;
-    DWORD one = 1;
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &one, sizeof one);
+    /* Smart correction on (Suggestions), as the settings window would set it; restored afterwards. */
+    ini_backup();
+    ini_with_smart(1);
 
     child c;
     CHECK(start_child(&c, L"LangSwitch target C", false));
@@ -1127,8 +1177,7 @@ TEST(real_app_correction) {
     }
     stop_child(&c);
 restore:
-    if (had) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
-    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
+    ini_restore();
 }
 
 
@@ -1542,10 +1591,8 @@ static void continuation_in(const wchar_t *mode, const char *name, HWND ov) {
 
 TEST(typing_continues_after_correction) {
     if (!g_app) { NOT_RUN("typing_continues_after_correction", "LangSwitch.exe path not given"); return; }
-    DWORD old = 0, bytes = sizeof old;
-    bool had = RegGetValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", RRF_RT_REG_DWORD, NULL, &old, &bytes) == ERROR_SUCCESS;
-    DWORD one = 1;
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &one, sizeof one);
+    ini_backup();
+    ini_with_smart(1);
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
     if (launch_app(&pi)) {
@@ -1567,8 +1614,230 @@ TEST(typing_continues_after_correction) {
     } else {
         CHECK(!"LangSwitch.exe did not start");
     }
-    if (had) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
+    ini_restore();
+}
+
+
+/* ======================================================================
+ * Settings window and persistence (Phase 05), with the real executable
+ * ====================================================================== */
+
+static HWND find_settings_of(DWORD pid, int *count) {
+    HWND w = NULL, found = NULL;
+    int n = 0;
+    while ((w = FindWindowExW(NULL, w, LS_SETTINGS_CLASS, NULL)) != NULL) {
+        DWORD p = 0;
+        GetWindowThreadProcessId(w, &p);
+        if (p == pid && IsWindowVisible(w)) { found = w; n++; }
+    }
+    if (count) *count = n;
+    return found;
+}
+
+static HWND tray_of(DWORD pid) {
+    HWND tray = NULL;
+    while ((tray = FindWindowExW(NULL, tray, L"LangSwitch.Tray", NULL)) != NULL) {
+        DWORD p = 0;
+        GetWindowThreadProcessId(tray, &p);
+        if (p == pid) return tray;
+    }
+    return NULL;
+}
+
+static double ws_mb(HANDLE p) {
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof pmc);
+    pmc.cb = sizeof pmc;
+    GetProcessMemoryInfo(p, &pmc, sizeof pmc);
+    return (double)pmc.WorkingSetSize / 1048576.0;
+}
+
+static void quit_app(PROCESS_INFORMATION *pi) {
+    HWND tray = tray_of(pi->dwProcessId);
+    if (tray) PostMessageW(tray, WM_CLOSE, 0, 0);
+    if (WaitForSingleObject(pi->hProcess, 5000) != WAIT_OBJECT_0) TerminateProcess(pi->hProcess, 1);
+    CloseHandle(pi->hProcess);
+    pi->hProcess = NULL;
+}
+
+static HWND wait_overlay(PROCESS_INFORMATION *pi) {
+    HWND ov = NULL;
+    for (int i = 0; i < 300 && !(ov && IsWindowVisible(ov)); i++) { ov = find_overlay_of(pi->dwProcessId); pump(10); }
+    return ov;
+}
+
+TEST(settings_store_first_run_malformed_and_applied) {
+    if (!g_app) { NOT_RUN("settings_store_first_run_malformed_and_applied", "LangSwitch.exe path not given"); return; }
+    ini_backup();
+    wchar_t path[MAX_PATH * 2];
+    CHECK(ls_store_path(path, MAX_PATH * 2));
+    /* 1. first run: no file, a previous version's locked Automatic in the registry */
+    DeleteFileW(path);
+    DWORD old = 0, bytes = sizeof old, two = 2;
+    bool had_reg = RegGetValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", RRF_RT_REG_DWORD, NULL, &old, &bytes) == ERROR_SUCCESS;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &two, sizeof two);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    char text[16384];
+    DWORD len = 0;
+    if (launch_app(&pi)) {
+        CHECK(wait_overlay(&pi) != NULL);
+        pump(300);
+        CHECK(ini_read(text, sizeof text, &len));
+        printf("    first run wrote settings.ini (%lu bytes)\n", len);
+        CHECK(strstr(text, "[CSL]") && strstr(text, "version=1"));
+        CHECK(strstr(text, "smart_mode=1") != NULL);                 /* migrated, Automatic stays locked */
+        CHECK(strstr(text, "smart_mode=2") == NULL);
+        CHECK(strstr(text, "shortcut_settings=Ctrl+Alt+O") != NULL);
+        /* nothing typed is ever stored: only keys of the schema */
+        CHECK(strstr(text, "text") == NULL && strstr(text, "clipboard") == NULL);
+        quit_app(&pi);
+    } else CHECK(!"LangSwitch.exe did not start");
+    if (had_reg) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
+
+    /* 2. a malformed file never stops CSL: it starts with defaults and repairs the file */
+    CHECK(ini_write_text("\x01\x02 this is not a settings file \xff"));
+    if (launch_app(&pi)) {
+        HWND ov = wait_overlay(&pi);
+        CHECK(ov && IsWindowVisible(ov));
+        pump(300);
+        CHECK(ini_read(text, sizeof text, &len) && strstr(text, "[CSL]") != NULL);
+        quit_app(&pi);
+    } else CHECK(!"LangSwitch.exe did not start");
+
+    /* 3. saved preferences apply at startup: 150% scale, top left, out-of-range values clamped */
+    ls_settings st;
+    ls_settings_defaults(&st);
+    st.scale_pct = 150;
+    st.position = LS_POS_TOP_LEFT;
+    char ini[8192];
+    ls_settings_to_ini(&st, ini, sizeof ini);
+    CHECK(ini_write_text(ini));
+    if (launch_app(&pi)) {
+        HWND ov = wait_overlay(&pi);
+        SetCursorPos(50, 700);
+        pump(600);
+        RECT wr, box;
+        GetWindowRect(ov, &wr);
+        float s = (float)GetDpiForWindow(ov) / 96.0f;
+        CHECK(island_box(ov, &box));
+        HMONITOR mon = MonitorFromWindow(ov, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof mi };
+        GetMonitorInfoW(mon, &mi);
+        printf("    150%% / top left: island %ldx%ld at x %ld (work area left %ld)\n", box.right - box.left, box.bottom - box.top, box.left, mi.rcWork.left);
+        CHECK(abs((int)(box.bottom - box.top) - ls_dip_to_px(26 * 1.5f, s)) <= 1);
+        CHECK(abs((int)(box.left - mi.rcWork.left) - ls_dip_to_px(LS_SIDE_MARGIN_DIP, s)) <= 1);
+        CHECK(box.top == mi.rcWork.top);
+        SetCursorPos(box.left + 10, box.top + 8);
+        pump(1200);
+        CHECK(island_box(ov, &box));
+        save_screen("app-scale-150-top-left", mi.rcWork.left, mi.rcWork.top, (box.right - mi.rcWork.left) + 40, (box.bottom - box.top) + 16);
+        SetCursorPos(50, 700);
+        pump(600);
+        quit_app(&pi);
+    } else CHECK(!"LangSwitch.exe did not start");
+    ini_restore();
+}
+
+TEST(settings_window_from_the_island_and_shortcut) {
+    if (!g_app) { NOT_RUN("settings_window_from_the_island_and_shortcut", "LangSwitch.exe path not given"); return; }
+    ini_backup();
+    ini_with_smart(0);
+    child c;
+    if (!start_child(&c, L"LangSwitch target S", false)) { CHECK(!"target did not start"); ini_restore(); return; }
+    pump(200);
+    if (!make_foreground(c.hwnd)) { NOT_RUN("settings_window_from_the_island_and_shortcut", "no interactive foreground"); stop_child(&c); ini_restore(); return; }
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (!launch_app(&pi)) { CHECK(!"LangSwitch.exe did not start"); stop_child(&c); ini_restore(); return; }
+    HWND ov = wait_overlay(&pi);
+    make_foreground(c.hwnd);
+    SetCursorPos(50, 700);
+    pump(800);
+    double ws_idle = ws_mb(pi.hProcess);
+    RECT box;
+    CHECK(island_box(ov, &box));
+    float s = (float)GetDpiForWindow(ov) / 96.0f;
+    /* 1. hover deliberately, then click the settings button with real input */
+    mouse_move_abs((box.left + box.right) / 2, box.top + (box.bottom - box.top) / 2);
+    for (int i = 0; i < 200 && !overlay_takes_input(ov); i++) pump(5);
+    pump(350);
+    CHECK(island_box(ov, &box));
+    int bx = box.right - ls_dip_to_px(7 + 16, s), by = box.top + ls_dip_to_px(23, s);
+    click_at(bx, by);
+    HWND sw = NULL;
+    int count = 0;
+    for (int i = 0; i < 200 && !sw; i++) { pump(10); sw = find_settings_of(pi.dwProcessId, &count); }
+    CHECK(sw != NULL);
+    printf("    settings window opened from the island's settings button: %s\n", sw ? "yes" : "no");
+    if (sw) {
+        pump(300);
+        CHECK(count == 1);
+        CHECK(GetForegroundWindow() == sw);                         /* an ordinary window: it has the focus */
+        LONG_PTR ex = GetWindowLongPtrW(ov, GWL_EXSTYLE);
+        CHECK((ex & WS_EX_NOACTIVATE) != 0);                          /* the island itself stays non-activating */
+        RECT cr;
+        GetClientRect(sw, &cr);
+        UINT dpi = GetDpiForWindow(sw);
+        printf("    settings client %ldx%ld px at %u DPI\n", cr.right, cr.bottom, dpi);
+        CHECK(abs((int)cr.right - MulDiv(760, (int)dpi, 96)) <= 2 && abs((int)cr.bottom - MulDiv(560, (int)dpi, 96)) <= 2);
+        wchar_t title[64];
+        GetWindowTextW(sw, title, 64);
+        CHECK(!wcscmp(title, L"CSL Settings"));
+        /* 2. one instance: asking again brings the same window forward */
+        HWND tray = tray_of(pi.dwProcessId);
+        PostMessageW(tray, LS_WM_SETTINGS, 0, 0);
+        pump(300);
+        CHECK(find_settings_of(pi.dwProcessId, &count) == sw && count == 1);
+        /* 3. every page, captured from the real window */
+        static const char *pages[] = { "general", "appearance", "behavior", "correction", "shortcuts", "applications", "about" };
+        RECT wr;
+        GetWindowRect(sw, &wr);
+        for (int p = 0; p < LS_PAGE_COUNT; p++) {
+            PostMessageW(tray, LS_WM_SETTINGS_PAGE, (WPARAM)p, 0);
+            pump(500);
+            char name[64];
+            snprintf(name, sizeof name, "settings-page-%s", pages[p]);
+            save_screen(name, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
+        }
+        double ws_open = ws_mb(pi.hProcess);
+        printf("    working set: idle %.2f MB, settings open %.2f MB\n", ws_idle, ws_open);
+        CHECK(ws_open < 40.0);
+        /* 4. closing settings does not exit CSL */
+        PostMessageW(sw, WM_CLOSE, 0, 0);
+        pump(400);
+        CHECK(!IsWindow(sw));
+        CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+        CHECK(IsWindowVisible(ov));
+        pump(500);
+        printf("    working set after closing settings: %.2f MB\n", ws_mb(pi.hProcess));
+        /* 5. the Open settings shortcut (real keys) */
+        make_foreground(c.hwnd);
+        pump(100);
+        send_hotkey('O');
+        sw = NULL;
+        for (int i = 0; i < 200 && !sw; i++) { pump(10); sw = find_settings_of(pi.dwProcessId, NULL); }
+        printf("    Ctrl+Alt+O opened settings: %s\n", sw ? "yes" : "no");
+        CHECK(sw != NULL);
+        if (sw) PostMessageW(sw, WM_CLOSE, 0, 0);
+        pump(300);
+        /* 6. Ctrl+Alt+H hides and shows the island and the choice persists */
+        make_foreground(c.hwnd);
+        send_hotkey('H');
+        pump(500);
+        CHECK(!IsWindowVisible(ov));
+        pump(800);                                                    /* debounced save */
+        char text[16384];
+        DWORD len = 0;
+        CHECK(ini_read(text, sizeof text, &len) && strstr(text, "show_island=0") != NULL);
+        send_hotkey('H');
+        pump(500);
+        CHECK(IsWindowVisible(ov));
+    }
+    quit_app(&pi);
+    stop_child(&c);
+    ini_restore();
 }
 
 int wmain(int argc, wchar_t **argv) {
@@ -1614,6 +1883,8 @@ int wmain(int argc, wchar_t **argv) {
     RUN(edit_typing_produces_win_events);
     RUN(real_app_lifecycle_and_measurements);
     RUN(island_click_through_and_intentional_activation);
+    RUN(settings_store_first_run_malformed_and_applied);
+    RUN(settings_window_from_the_island_and_shortcut);
     RUN(real_app_correction);
     RUN(typing_continues_after_correction);
     printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");

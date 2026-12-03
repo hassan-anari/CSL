@@ -47,22 +47,8 @@ void ls_tray_remove(HWND owner) {
 int ls_tray_menu(HWND owner, const ls_tray_state *st) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return 0;
-    AppendMenuW(menu, MF_STRING, LS_CMD_TOGGLE, st->overlay_visible ? L"Hide" : L"Show");
-    AppendMenuW(menu, MF_STRING | (st->startup_enabled ? MF_CHECKED : 0), LS_CMD_STARTUP, L"Start with Windows");
-    HMENU smart = CreatePopupMenu();
-    if (smart) {
-        AppendMenuW(smart, MF_STRING | (st->smart_mode == 0 ? MF_CHECKED : 0), LS_CMD_SMART_OFF, L"Off");
-        AppendMenuW(smart, MF_STRING | (st->smart_mode == 1 ? MF_CHECKED : 0), LS_CMD_SMART_SUGGEST, L"Suggestions");
-        AppendMenuW(smart, MF_STRING | (st->smart_mode == 2 ? MF_CHECKED : 0) | (st->auto_available ? 0 : MF_GRAYED),
-                    LS_CMD_SMART_AUTO, st->auto_available ? L"Automatic" : L"Automatic (locked until its accuracy gate passes)");
-        AppendMenuW(menu, MF_POPUP, (UINT_PTR)smart, L"Smart Correction");
-    }
-    if (st->app && st->app[0]) {
-        wchar_t label[128];
-        swprintf(label, 128, L"Pause Smart Correction for %ls", st->app);
-        AppendMenuW(menu, MF_STRING | (st->app_paused ? MF_CHECKED : 0) | (st->smart_mode ? 0 : MF_GRAYED), LS_CMD_PAUSE_APP, label);
-    }
-    if (st->note && st->note[0]) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, st->note);
+    /* lifecycle only: every preference lives in the settings window */
+    AppendMenuW(menu, MF_STRING, LS_CMD_TOGGLE, st->overlay_visible ? L"Hide Dynamic Island" : L"Show Dynamic Island");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, LS_CMD_EXIT, L"Exit");
     POINT pt;

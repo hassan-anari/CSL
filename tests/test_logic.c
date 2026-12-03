@@ -436,6 +436,158 @@ TEST(font_metric_parsing_rejects_garbage) {
     CHECK(ls_font_ascent_ratio(junk, 5) == 0.0f);
 }
 
+/* ---- settings model ---- */
+
+#include "ls_settings.h"
+
+TEST(settings_defaults_match_the_spec) {
+    ls_settings s;
+    ls_settings_defaults(&s);
+    CHECK(s.version == LS_SETTINGS_VERSION);
+    CHECK(s.show_island && s.scale_pct == 100 && s.idle_opacity == 65 && s.active_opacity == 97);
+    CHECK(s.theme == LS_THEME_SYSTEM && s.position == LS_POS_TOP_CENTER);
+    CHECK(s.activation == LS_ACTIVATE_DELAYED && s.hover_delay_ms == 450 && s.collapse_delay_ms == 250);
+    CHECK(s.click_through && s.drag_protection && s.animations && s.anim_ms == 180 && s.feedback);
+    CHECK(s.quiet == LS_QUIET_OFF);
+    CHECK(s.smart_mode == 0);                          /* new install: off */
+    CHECK(s.suggest_delay_ms == 700 && s.trailing_space);
+    char b[48];
+    const char *want[LS_SC_COUNT] = { "Ctrl+Alt+Space", "Ctrl+Alt+Backspace", "Ctrl+Alt+I", "Ctrl+Alt+Enter",
+                                      "Ctrl+Alt+Escape", "Ctrl+Alt+O", "Ctrl+Alt+H" };
+    for (int i = 0; i < LS_SC_COUNT; i++) {
+        CHECK(!strcmp(ls_hotkey_format(s.shortcuts[i], b, sizeof b), want[i]));
+        CHECK(ls_shortcut_check(&s, (ls_shortcut_action)i, s.shortcuts[i]) == LS_SC_OK);
+    }
+    CHECK(ls_settings_validate(&s, false) == 0);       /* defaults are valid as they are */
+}
+
+TEST(settings_validation_clamps_snaps_and_locks_automatic) {
+    ls_settings s;
+    ls_settings_defaults(&s);
+    s.scale_pct = 300; s.idle_opacity = 10; s.active_opacity = 50; s.theme = 9; s.position = -1;
+    s.activation = 7; s.hover_delay_ms = 473; s.collapse_delay_ms = -5; s.anim_ms = 1000; s.quiet = 5;
+    s.smart_mode = 2; s.suggest_delay_ms = 760;
+    CHECK(ls_settings_validate(&s, false) > 0);
+    CHECK(s.scale_pct == 150 && s.idle_opacity == 35 && s.active_opacity == 65);
+    CHECK(s.theme == LS_THEME_SYSTEM && s.position == LS_POS_TOP_CENTER && s.activation == LS_ACTIVATE_DELAYED);
+    CHECK(s.hover_delay_ms == 450 || s.hover_delay_ms == 500);
+    CHECK(s.hover_delay_ms % 50 == 0 && s.collapse_delay_ms == 0 && s.anim_ms == 400 && s.quiet == LS_QUIET_OFF);
+    CHECK(s.smart_mode == 1);                          /* locked Automatic never survives */
+    CHECK(s.suggest_delay_ms == 800);
+    s.smart_mode = 2;
+    ls_settings_validate(&s, true);
+    CHECK(s.smart_mode == 2);                          /* only once its gate passes */
+    s.scale_pct = 77;
+    ls_settings_validate(&s, false);
+    CHECK(s.scale_pct == 75);
+}
+
+TEST(shortcut_rules) {
+    ls_settings s;
+    ls_settings_defaults(&s);
+    ls_hotkey k;
+    CHECK(ls_hotkey_parse("ctrl+alt+k", &k) && k.vk == 'K' && k.mods == (LS_MOD_CONTROL | LS_MOD_ALT));
+    CHECK(ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_OK);
+    CHECK(ls_hotkey_parse("Enter", &k) && ls_shortcut_check(&s, LS_SC_ACCEPT, k) == LS_SC_ERR_NEEDS_MODIFIER);   /* bare Enter */
+    CHECK(ls_hotkey_parse("Space", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_NEEDS_MODIFIER);
+    CHECK(ls_hotkey_parse("Escape", &k) && ls_shortcut_check(&s, LS_SC_DISMISS, k) == LS_SC_ERR_NEEDS_MODIFIER);
+    CHECK(ls_hotkey_parse("Shift+A", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_NEEDS_MODIFIER);
+    CHECK(ls_hotkey_parse("Win+Ctrl+A", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_WINDOWS_KEY);
+    CHECK(ls_hotkey_parse("Alt+Tab", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Alt+F4", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Ctrl+Escape", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Ctrl+Shift+Escape", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Ctrl+Alt+Delete", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Ctrl+C", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Alt+F", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_RESERVED);
+    CHECK(ls_hotkey_parse("Ctrl+Alt+H", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_ERR_DUPLICATE);
+    CHECK(ls_shortcut_check(&s, LS_SC_VISIBILITY, k) == LS_SC_OK);   /* its own is fine */
+    CHECK(ls_hotkey_parse("Ctrl+F9", &k) && ls_shortcut_check(&s, LS_SC_MANUAL, k) == LS_SC_OK);
+    CHECK(!ls_hotkey_parse("Ctrl+Alt+", &k));
+    CHECK(!ls_hotkey_parse("Hyper+X", &k));
+    CHECK(!ls_hotkey_parse("Ctrl+Alt+F25", &k));
+    char b[48];
+    for (int i = 0; i < LS_SC_COUNT; i++) {
+        ls_hotkey r;
+        CHECK(ls_hotkey_parse(ls_hotkey_format(s.shortcuts[i], b, sizeof b), &r) && ls_hotkey_equal(r, s.shortcuts[i]));
+    }
+    /* validation repairs duplicates and invalid entries */
+    s.shortcuts[LS_SC_UNDO] = s.shortcuts[LS_SC_MANUAL];
+    s.shortcuts[LS_SC_SETTINGS].mods = 0;
+    ls_settings_validate(&s, false);
+    CHECK(!strcmp(ls_hotkey_format(s.shortcuts[LS_SC_UNDO], b, sizeof b), "Ctrl+Alt+Backspace"));
+    CHECK(!strcmp(ls_hotkey_format(s.shortcuts[LS_SC_SETTINGS], b, sizeof b), "Ctrl+Alt+O"));
+    for (int i = 0; i < LS_SC_COUNT; i++) CHECK(s.shortcuts[i].vk != 0);   /* no action left without one */
+}
+
+TEST(settings_ini_round_trip) {
+    ls_settings s, r;
+    ls_settings_defaults(&s);
+    s.scale_pct = 125; s.idle_opacity = 50; s.theme = LS_THEME_DARK; s.position = LS_POS_TOP_RIGHT;
+    s.activation = LS_ACTIVATE_ALT; s.hover_delay_ms = 800; s.click_through = false; s.anim_ms = 250;
+    s.quiet = LS_QUIET_UNTIL; s.quiet_until = 1900000000; s.smart_mode = 1; s.trailing_space = false;
+    ls_hotkey_parse("Ctrl+Shift+F7", &s.shortcuts[LS_SC_MANUAL]);
+    CHECK(ls_settings_add_app(&s, "Notepad.EXE"));
+    CHECK(ls_settings_add_app(&s, "code.exe"));
+    CHECK(!ls_settings_add_app(&s, "notepad.exe"));        /* duplicate */
+    CHECK(!ls_settings_add_app(&s, "C:\\x\\a.exe"));       /* paths are not identities */
+    CHECK(!ls_settings_add_app(&s, "notepad"));
+    char ini[4096];
+    size_t n = ls_settings_to_ini(&s, ini, sizeof ini);
+    CHECK(n > 0);
+    CHECK(strstr(ini, "shortcut_manual=Ctrl+Shift+F7") != NULL);
+    CHECK(strstr(ini, "exclude=notepad.exe") != NULL);
+    ls_settings_defaults(&r);
+    ls_ini_result res = ls_settings_from_ini(&r, ini, n);
+    CHECK(res.recognized && res.version == 1 && res.unknown_keys == 0 && res.bad_values == 0);
+    CHECK(ls_settings_validate(&r, false) == 0);
+    CHECK(memcmp(&r, &s, sizeof s) == 0);
+    CHECK(ls_settings_to_ini(&s, ini, 64) == 0);           /* does not fit: nothing half written */
+}
+
+TEST(settings_ini_malformed_and_unknown) {
+    const char *t = "\xEF\xBB\xBF; comment\n[CSL]\nversion=1\nscale_percent=abc\nidle_opacity=55\nfuture_key=7\n"
+                    "theme = 2 \nshow_island=5\nshortcut_undo=Ctrl+Win+X\nno equals here\n[Other]\nx=1\n"
+                    "[Applications]\nexclude=Word.exe\nexclude=../bad\n";
+    ls_settings s;
+    ls_settings_defaults(&s);
+    ls_ini_result r = ls_settings_from_ini(&s, t, strlen(t));
+    CHECK(r.recognized);
+    CHECK(r.unknown_keys == 2);                            /* future_key, [Other] x */
+    CHECK(r.bad_values == 4);                              /* scale, show_island, no '=', ../bad */
+    ls_settings_validate(&s, false);
+    CHECK(s.scale_pct == 100 && s.idle_opacity == 55 && s.theme == LS_THEME_DARK && s.show_island);
+    char b[48];
+    CHECK(!strcmp(ls_hotkey_format(s.shortcuts[LS_SC_UNDO], b, sizeof b), "Ctrl+Alt+Backspace"));   /* invalid: default */
+    CHECK(s.app_count == 1 && !strcmp(s.apps[0], "word.exe"));
+    /* garbage: not recognized, defaults stand */
+    ls_settings g;
+    ls_settings_defaults(&g);
+    const char junk[] = "\x01\x02 binary \xff\xfe garbage";
+    ls_ini_result jr = ls_settings_from_ini(&g, junk, sizeof junk - 1);
+    CHECK(!jr.recognized);
+    ls_settings d;
+    ls_settings_defaults(&d);
+    ls_settings_validate(&g, false);
+    CHECK(memcmp(&g, &d, sizeof d) == 0);
+    /* a very long line is skipped, not overflowed */
+    static char longline[2000];
+    memset(longline, 'a', sizeof longline - 1);
+    ls_settings_from_ini(&g, longline, strlen(longline));
+}
+
+TEST(quiet_mode) {
+    ls_settings s;
+    ls_settings_defaults(&s);
+    CHECK(!ls_quiet_active(&s, 100));
+    s.quiet = LS_QUIET_UNTIL; s.quiet_until = 1000;
+    CHECK(ls_quiet_active(&s, 999));
+    CHECK(!ls_quiet_expire(&s, 999));
+    CHECK(ls_quiet_expire(&s, 1000) && s.quiet == LS_QUIET_OFF && !ls_quiet_active(&s, 1000));
+    s.quiet = LS_QUIET_MANUAL;
+    CHECK(ls_quiet_active(&s, 1e12) && !ls_quiet_expire(&s, 1e12));
+}
+
 TEST(contrast_text_choice) {
     ls_rgb white = { 255, 255, 255 }, black = { 0, 0, 0 };
     CHECK_NEAR(ls_contrast(white, black), 21.0, 0.01);
@@ -493,6 +645,12 @@ int main(void) {
     RUN(click_through_off_keeps_idle_island_interactive);
     RUN(hidden_suggestion_and_feedback_states);
     RUN(font_metric_parsing_rejects_garbage);
+    RUN(settings_defaults_match_the_spec);
+    RUN(settings_validation_clamps_snaps_and_locks_automatic);
+    RUN(shortcut_rules);
+    RUN(settings_ini_round_trip);
+    RUN(settings_ini_malformed_and_unknown);
+    RUN(quiet_mode);
     RUN(contrast_text_choice);
     RUN(startup_command_quotes_paths_with_spaces);
     return TEST_SUMMARY();

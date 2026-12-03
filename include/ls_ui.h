@@ -77,6 +77,9 @@ typedef struct ls_view {
     ls_interaction_config interaction;
     ls_pointer pointer;
     bool open_request;                    /* activation shortcut pressed since the last frame */
+    float anim_duration;                  /* island open / close, seconds (0 = LS_EXPAND_DURATION) */
+    bool preview;                         /* a static picture (settings preview): no input, no state machine */
+    float preview_t;                      /* with preview: 0 idle .. 1 open */
     ls_palette palette;
     ls_notice notice;
 } ls_view;

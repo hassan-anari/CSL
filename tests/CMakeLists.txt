@@ -26,7 +26,7 @@ if(WIN32)
     endif()
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/native-evidence)
     add_test(NAME native COMMAND test_native $<TARGET_FILE:LangSwitch> ${CMAKE_BINARY_DIR}/native-evidence ${PROJECT_SOURCE_DIR}/data/lexicon.bin)
-    set_tests_properties(native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    set_tests_properties(native PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 endif()
 
 if(WIN32)

@@ -1046,13 +1046,217 @@ TEST(hugeicons_resource_has_every_role) {
                             LS_ICON_SHORTCUTS, LS_ICON_APPLICATIONS, LS_ICON_INFO, LS_ICON_CHECK, LS_ICON_CLOSE, LS_ICON_UNDO,
                             LS_ICON_RESET, LS_ICON_VISIBILITY, LS_ICON_HIDDEN, LS_ICON_STARTUP, LS_ICON_WARNING, LS_ICON_CHEVRON_DOWN,
                             LS_ICON_CHEVRON_RIGHT, LS_ICON_SEARCH, LS_ICON_ADD, LS_ICON_REMOVE, LS_ICON_EXTERNAL_LINK, LS_ICON_MAGIC,
-                            LS_ICON_TRANSLATE, LS_ICON_PAUSE };
+                            LS_ICON_TRANSLATE, LS_ICON_PAUSE, LS_ICON_CHEVRON_LEFT, LS_ICON_CHEVRON_UP, LS_ICON_UNFOLD,
+                            LS_ICON_CIRCLE_CHECK, LS_ICON_CIRCLE_X, LS_ICON_CIRCLE_ALERT, LS_ICON_DELETE, LS_ICON_MORE,
+                            LS_ICON_ARROW_UP, LS_ICON_ARROW_DOWN, LS_ICON_SUN, LS_ICON_MOON, LS_ICON_MONITOR, LS_ICON_CLOCK };
     { volatile int n_icons = (int)(sizeof icons / sizeof icons[0]); CHECK(n_icons == LS_ICON_COUNT); }
     for (int i = 0; i < LS_ICON_COUNT; i++) {
         cui_text_metrics m = cui_measure_text(h.ui, h.icons, 20, icons[i], (int)strlen(icons[i]));
         CHECK_NEAR(m.width, 20, 0.5);                           /* every glyph present, one em wide */
     }
+    /* CUI's own component icons resolve to Hugeicons glyphs too */
+    const char *cui_icons[] = { CUI_ICON_CHECK, CUI_ICON_X, CUI_ICON_CHEVRON_DOWN, CUI_ICON_CHEVRON_RIGHT, CUI_ICON_SEARCH,
+                                CUI_ICON_PLUS, CUI_ICON_MINUS, CUI_ICON_INFO, CUI_ICON_TRIANGLE_ALERT, CUI_ICON_CIRCLE_CHECK };
+    for (int i = 0; i < 10; i++)
+        CHECK_NEAR(cui_measure_text(h.ui, h.icons, 20, cui_icons[i], (int)strlen(cui_icons[i])).width, 20, 0.5);
     h_free(&h);
+}
+
+/* ---------------- settings window ---------------- */
+
+#include "ls_settings_ui.h"
+
+typedef struct sharness { harness h; ls_settings_state st; ls_settings s; ls_settings_info info; ls_settings_result res; } sharness;
+
+static void s_info(sharness *x, bool dark) {
+    memset(&x->info, 0, sizeof x->info);
+    memcpy(x->info.fonts, x->h.fonts, sizeof x->h.fonts);
+    x->info.cap_ratio = x->h.cap_ratio;
+    x->info.palette = dark ? palette_dark(ACCENT_BLUE) : palette_light((ls_rgb){ 0, 95, 184 });
+    x->info.dark = dark;
+    x->info.label_count = 2;
+    x->info.labels[0] = "EN"; x->info.labels[1] = "FA";
+    x->info.active = 1;
+    x->info.foreground_app = "notepad.exe";
+    x->info.foreground_support = LS_APP_SUPPORTED;
+    x->info.version = "0.5.0"; x->info.commit = "test"; x->info.platform = "Windows 11 x64 (test)";
+    x->info.quiet_until_text = "14:30";
+}
+
+static void s_frame(sharness *x, float scale) {
+    harness *h = &x->h;
+    h->scale = scale;
+    ls_settings_apply_theme(h->ui, &x->info);
+    cui_set_viewport(h->ui, LS_SETTINGS_W_DIP, LS_SETTINGS_H_DIP, scale);
+    cui_begin_frame(h->ui, 1.0f / 60.0f);
+    ls_settings_frame(h->ui, &x->info, &x->st, &x->s, &x->res);
+    cui_end_frame(h->ui);
+    const cui_draw_data *dd = cui_get_draw_data(h->ui);
+    if (dd->width_px != h->w || dd->height_px != h->h) {
+        free(h->px);
+        h->w = dd->width_px; h->h = dd->height_px;
+        h->px = calloc((size_t)h->w * (size_t)h->h, 4);
+    }
+    cui_sw_render(h->sw, dd, h->px, h->w, h->h, h->w * 4, CUI_SW_RGBA);
+}
+
+static void s_png(sharness *x, const char *name) {
+    if (!g_out_dir) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s.png", g_out_dir, name);
+    cui_write_png(path, x->h.px, x->h.w, x->h.h, x->h.w * 4);
+}
+
+static bool s_init(sharness *x, bool dark) {
+    memset(x, 0, sizeof *x);
+    if (!h_init(&x->h, 1.0f)) return false;
+    cui_font_set_role(x->h.ui, CUI_FONT_DISPLAY, x->h.fonts[LS_TYPE_HEADING]);
+    ls_settings_defaults(&x->s);
+    ls_settings_state_init(&x->st);
+    s_info(x, dark);
+    return true;
+}
+
+static int s_count(sharness *x, ls_rectf r, ls_rgb c, int tol) { return h_ink(&x->h, r, c, tol).n; }
+
+TEST(settings_pages_render_light_and_dark) {
+    for (int dark = 0; dark < 2; dark++) {
+        sharness x;
+        CHECK(s_init(&x, dark != 0));
+        for (int p = 0; p < LS_PAGE_COUNT; p++) {
+            x.st.page = p;
+            for (int i = 0; i < 6; i++) s_frame(&x, 1.0f);
+            CHECK(x.h.w == 760 && x.h.h == 560);
+            CHECK(h_premul_violations(&x.h) == 0);
+            /* the sidebar's selected page uses the accent */
+            ls_rgb acc = x.info.palette.accent;
+            int acc_n = s_count(&x, (ls_rectf){ 0, 60, 212, 300 }, acc, 40);
+            if (acc_n <= 30) printf("    page %d dark %d: %d accent px\n", p, dark, acc_n);
+            CHECK(acc_n > 30);
+            /* opaque window: every pixel painted */
+            int holes = 0;
+            for (int i = 0; i < x.h.w * x.h.h; i++) if (x.h.px[i * 4 + 3] < 255) holes++;
+            CHECK(holes == 0);
+            char name[64];
+            snprintf(name, sizeof name, "settings-%s-%s", ls_settings_page_name(p), dark ? "dark" : "light");
+            for (char *c = name; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c - 'A' + 'a');
+            s_png(&x, name);
+        }
+        h_free(&x.h);
+    }
+}
+
+TEST(settings_preview_reuses_the_island_renderer) {
+    sharness x;
+    CHECK(s_init(&x, true));
+    x.st.page = LS_PAGE_APPEARANCE;
+    for (int i = 0; i < 6; i++) s_frame(&x, 1.0f);
+    ls_rectf preview = { 212, 60, 548, 130 };
+    int base = s_count(&x, preview, ACCENT_BLUE, 12);
+    printf("    preview accent pixels at 100%%: %d\n", base);
+    CHECK(base > 200);                              /* idle pill and open active segment */
+    x.s.scale_pct = 150;                            /* a setting change reaches the preview at once */
+    for (int i = 0; i < 3; i++) s_frame(&x, 1.0f);
+    int big = s_count(&x, (ls_rectf){ 212, 60, 548, 180 }, ACCENT_BLUE, 12);
+    printf("    preview accent pixels at 150%%: %d\n", big);
+    CHECK(big > base * 3 / 2);
+    s_png(&x, "settings-appearance-scale-150");
+    x.s.scale_pct = 100;
+    x.s.idle_opacity = 35;
+    s_frame(&x, 1.0f);
+    s_png(&x, "settings-appearance-idle-35");
+    h_free(&x.h);
+}
+
+TEST(settings_window_at_every_dpi) {
+    float scales[] = { 1.0f, 1.25f, 1.5f, 1.75f, 2.0f };
+    for (int i = 0; i < 5; i++) {
+        sharness x;
+        CHECK(s_init(&x, false));
+        x.st.page = LS_PAGE_BEHAVIOR;
+        for (int f = 0; f < 4; f++) s_frame(&x, scales[i]);
+        CHECK(x.h.w == ls_dip_to_px(760, scales[i]) && x.h.h == ls_dip_to_px(560, scales[i]));
+        CHECK(h_premul_violations(&x.h) == 0);
+        if (i == 4) s_png(&x, "settings-behavior-200pct");
+        h_free(&x.h);
+    }
+}
+
+TEST(settings_reset_confirmation_and_locked_automatic) {
+    sharness x;
+    CHECK(s_init(&x, false));
+    x.st.page = LS_PAGE_GENERAL;
+    x.st.confirm_reset = true;
+    for (int i = 0; i < 20; i++) s_frame(&x, 1.0f);
+    CHECK(!x.res.reset);                            /* nothing happens without the confirming click */
+    s_png(&x, "settings-general-reset-confirm");
+    x.st.confirm_reset = false;
+    x.st.page = LS_PAGE_CORRECTION;
+    x.s.smart_mode = 1;
+    for (int i = 0; i < 6; i++) s_frame(&x, 1.0f);
+    CHECK(x.s.smart_mode == 1 && !x.res.changed);
+    h_free(&x.h);
+}
+
+TEST(settings_navigation_by_click) {
+    sharness x;
+    CHECK(s_init(&x, false));
+    for (int i = 0; i < 4; i++) s_frame(&x, 1.0f);
+    /* find each nav item by the accent highlight after clicking down the sidebar */
+    int visited = 0;
+    for (float y = 60; y < 360; y += 4) {
+        cui_input_mouse_move(x.h.ui, 80, y);
+        s_frame(&x, 1.0f);
+        cui_input_mouse_button(x.h.ui, CUI_MOUSE_LEFT, true);
+        s_frame(&x, 1.0f);
+        cui_input_mouse_button(x.h.ui, CUI_MOUSE_LEFT, false);
+        s_frame(&x, 1.0f);
+        visited |= 1 << x.st.page;
+    }
+    int reached = 0;
+    for (int p = 0; p < LS_PAGE_COUNT; p++) if (visited & (1 << p)) reached++;
+    printf("    pages reached by clicking the sidebar: %d of %d\n", reached, LS_PAGE_COUNT);
+    CHECK(visited == (1 << LS_PAGE_COUNT) - 1);
+    h_free(&x.h);
+}
+
+TEST(settings_switch_click_changes_the_setting) {
+    sharness x;
+    CHECK(s_init(&x, false));
+    x.st.page = LS_PAGE_GENERAL;
+    for (int i = 0; i < 6; i++) s_frame(&x, 1.0f);
+    /* click down the switch column: Start with Windows only asks the host; Show Dynamic Island changes the setting */
+    bool startup_asked = false, island_off = false;
+    for (float y = 90; y < 260 && !island_off; y += 3) {
+        cui_input_mouse_move(x.h.ui, 698, y);
+        s_frame(&x, 1.0f);
+        cui_input_mouse_button(x.h.ui, CUI_MOUSE_LEFT, true);
+        s_frame(&x, 1.0f);
+        cui_input_mouse_button(x.h.ui, CUI_MOUSE_LEFT, false);
+        s_frame(&x, 1.0f);
+        if (x.res.startup_request) { CHECK(x.res.startup_value); startup_asked = true; }
+        if (!x.s.show_island) { island_off = true; CHECK(x.res.changed); }
+    }
+    CHECK(startup_asked && island_off);
+    CHECK(!x.info.startup_enabled);                 /* the page never claims startup changed by itself */
+    for (int i = 0; i < 3; i++) s_frame(&x, 1.0f);
+    s_png(&x, "settings-general-island-hidden");
+    h_free(&x.h);
+}
+
+TEST(hotkey_combo_mapping) {
+    ls_settings s;
+    ls_settings_defaults(&s);
+    for (int i = 0; i < LS_SC_COUNT; i++) {
+        cui_key_combo c = ls_combo_from_hotkey(s.shortcuts[i]);
+        CHECK(c.key != CUI_KEY_NONE);
+        CHECK(ls_hotkey_equal(ls_hotkey_from_combo(c), s.shortcuts[i]));
+    }
+    cui_key_combo f = { CUI_MOD_CTRL | CUI_MOD_SHIFT, CUI_KEY_F7 };
+    ls_hotkey k = ls_hotkey_from_combo(f);
+    CHECK(k.vk == 0x76 && k.mods == (LS_MOD_CONTROL | LS_MOD_SHIFT));
+    cui_key_combo w = { CUI_MOD_SUPER | CUI_MOD_CTRL, CUI_KEY_A };
+    CHECK(ls_shortcut_check(&s, LS_SC_MANUAL, ls_hotkey_from_combo(w)) == LS_SC_ERR_WINDOWS_KEY);
 }
 
 int main(int argc, char **argv) {
@@ -1091,5 +1295,12 @@ int main(int argc, char **argv) {
     RUN(feedback_is_brief_and_click_through);
     RUN(vazirmatn_weights_and_persian_shaping);
     RUN(hugeicons_resource_has_every_role);
+    RUN(settings_pages_render_light_and_dark);
+    RUN(settings_preview_reuses_the_island_renderer);
+    RUN(settings_window_at_every_dpi);
+    RUN(settings_reset_confirmation_and_locked_automatic);
+    RUN(settings_navigation_by_click);
+    RUN(settings_switch_click_changes_the_setting);
+    RUN(hotkey_combo_mapping);
     return TEST_SUMMARY();
 }
