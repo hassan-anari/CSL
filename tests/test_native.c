@@ -61,7 +61,13 @@ static int run_target(const wchar_t *title, const wchar_t *mode) {
     wc.lpszClassName = TARGET_CLASS;
     RegisterClassExW(&wc);
     HWND w = CreateWindowExW(0, TARGET_CLASS, title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, 500, 300, NULL, NULL, inst, NULL);
-    g_edit = CreateWindowExW(0, L"EDIT", L"", estyle, 10, 10, 460, 220, w, (HMENU)1, inst, NULL);
+    const wchar_t *cls = L"EDIT";
+    if (mode && (!wcscmp(mode, L"--richedit") || !wcscmp(mode, L"--d2d"))) {
+        LoadLibraryW(L"msftedit.dll");
+        cls = !wcscmp(mode, L"--d2d") ? L"RichEditD2DPT" : L"RICHEDIT50W";
+    }
+    g_edit = CreateWindowExW(0, cls, L"", estyle, 10, 10, 460, 220, w, (HMENU)1, inst, NULL);
+    if (!g_edit) return 3;                       /* the class is not available here */
     SetWindowSubclass(g_edit, edit_subclass, 1, 0);
     ShowWindow(w, SW_SHOW);
     SetForegroundWindow(w);
@@ -1135,6 +1141,174 @@ restore:
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
 }
 
+/* Types ASCII letters and spaces as real key presses, through the target's active layout. */
+static void type_keys(const char *s) {
+    for (; *s; s++) {
+        WORD vk = *s == ' ' ? VK_SPACE : (WORD)(*s >= 'a' && *s <= 'z' ? *s - 'a' + 'A' : *s);
+        type_key(vk);
+        pump(30);
+    }
+}
+
+static void show_text(const char *name, const char *what, const wchar_t *w) {
+    char u[1024];
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof u, NULL, NULL);
+    printf("    %-14s %s: [%s]\n", name, what, u);
+}
+
+static void sel_of(child *c, int *s, int *e) {
+    DWORD a = 0, b = 0;
+    SendMessageW(edit_of(c), EM_GETSEL, (WPARAM)&a, (LPARAM)&b);
+    *s = (int)a; *e = (int)b;
+}
+
+/* After a correction, real typing goes on after the corrected text: nothing is
+ * selected and nothing is overwritten. Checked on Edit, RichEdit 5.0 and, when
+ * the class exists here, RichEditD2DPT (the control of Windows 11 Notepad). */
+static void continuation_in(const wchar_t *mode, const char *name, HWND ov) {
+    child c;
+    if (!start_child_mode(&c, L"LangSwitch target K", mode)) { printf("    %-14s NOT RUN (class not available)\n", name); g_not_run++; return; }
+    pump(200);
+    if (!make_foreground(c.hwnd)) { printf("    %-14s NOT RUN (no foreground)\n", name); g_not_run++; stop_child(&c); return; }
+    wchar_t buf[512];
+    int s, e;
+    /* EN -> FA by the shortcut, then Persian typing */
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"hello sghl", 6, 10);
+    send_hotkey(VK_SPACE);
+    bool ok1 = wait_text(&c, L"hello \u0633\u0644\u0627\u0645 ", 2000, NULL) || wait_text(&c, L"hello \u0633\u0644\u0627\u0645", 10, NULL);
+    sel_of(&c, &s, &e);
+    printf("    %-14s EN->FA: after correction sel %d..%d\n", name, s, e);
+    bool lay = wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL);
+    pump(150);
+    sel_of(&c, &s, &e);
+    printf("    %-14s EN->FA: after layout switch sel %d..%d\n", name, s, e);
+    type_keys("lk");
+    pump(200);
+    edit_get(&c, buf, 512);
+    bool t1 = !wcscmp(buf, L"hello \u0633\u0644\u0627\u0645 \u0645\u0646");
+    printf("    %-14s EN->FA then typing: %s\n", name, t1 ? "appended" : "WRONG");
+    show_text(name, "EN->FA text", buf);
+    CHECK(ok1 && lay && t1);
+    CHECK(GetForegroundWindow() == c.hwnd);
+    pump(1600);
+
+    /* FA -> EN by the shortcut, then English typing */
+    edit_set(&c, L"\u0627\u062B\u0645\u0645\u062E", 0, 5);
+    send_hotkey(VK_SPACE);
+    bool ok2 = wait_text(&c, L"hello ", 2000, NULL) || wait_text(&c, L"hello", 10, NULL);
+    bool lay2 = wait_layout(c.pi.dwThreadId, g_en, 1500, NULL);
+    pump(150);
+    type_keys("world");
+    pump(200);
+    edit_get(&c, buf, 512);
+    bool t2 = !wcscmp(buf, L"hello world");
+    printf("    %-14s FA->EN then typing: %s\n", name, t2 ? "appended" : "WRONG");
+    show_text(name, "FA->EN text", buf);
+    CHECK(ok2 && lay2 && t2);
+    pump(1600);
+
+    /* mid-sentence: no separator added, unrelated text kept */
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"a sghl b", 2, 6);
+    send_hotkey(VK_SPACE);
+    CHECK(wait_text(&c, L"a \u0633\u0644\u0627\u0645 b", 2000, NULL));
+    sel_of(&c, &s, &e);
+    CHECK(s == 6 && e == 6);
+    pump(1600);
+
+    /* existing trailing space is reused, not doubled */
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"sghl ", 0, 4);
+    send_hotkey(VK_SPACE);
+    CHECK(wait_text(&c, L"\u0633\u0644\u0627\u0645 ", 2000, NULL));
+    wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL);
+    pump(150);
+    type_keys("lk");
+    pump(200);
+    edit_get(&c, buf, 512);
+    CHECK(!wcscmp(buf, L"\u0633\u0644\u0627\u0645 \u0645\u0646"));
+    pump(1600);
+
+    /* punctuation boundary: no space before it */
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"sghl.", 0, 4);
+    send_hotkey(VK_SPACE);
+    CHECK(wait_text(&c, L"\u0633\u0644\u0627\u0645.", 2000, NULL));
+    pump(1600);
+
+    /* undo removes the inserted separator too */
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    edit_set(&c, L"x sghl", 2, 6);
+    send_hotkey(VK_SPACE);
+    CHECK(wait_text(&c, L"x \u0633\u0644\u0627\u0645 ", 2000, NULL));
+    pump(1800);
+    send_hotkey(VK_BACK);
+    CHECK(wait_text(&c, L"x sghl", 2000, NULL));
+    pump(1600);
+
+    /* smart suggestion accepted, then Persian typing */
+    edit_set(&c, L"", 0, 0);
+    ls_kb_request(c.hwnd, g_en);
+    wait_layout(c.pi.dwThreadId, g_en, 1000, NULL);
+    type_keys("sghl lk ");
+    pump(1500);
+    RECT box;
+    bool t3 = false;
+    if (ov && island_box(ov, &box) && box.bottom - box.top > 60) {
+        click_at(box.right - 12 - 30, box.bottom - 10 - 14);       /* Apply */
+        wait_text(&c, L"\u0633\u0644\u0627\u0645 \u0645\u0646 ", 2000, NULL);
+        wait_layout(c.pi.dwThreadId, g_fa, 1500, NULL);
+        pump(150);
+        type_keys("nhvl");
+        pump(200);
+        edit_get(&c, buf, 512);
+        t3 = !wcscmp(buf, L"\u0633\u0644\u0627\u0645 \u0645\u0646 \u062F\u0627\u0631\u0645");
+    }
+    printf("    %-14s suggestion then typing: %s\n", name, t3 ? "appended" : "WRONG");
+    show_text(name, "suggestion text", buf);
+    CHECK(t3);
+    CHECK(GetForegroundWindow() == c.hwnd);
+    stop_child(&c);
+    pump(1600);
+}
+
+TEST(typing_continues_after_correction) {
+    if (!g_app) { NOT_RUN("typing_continues_after_correction", "LangSwitch.exe path not given"); return; }
+    DWORD old = 0, bytes = sizeof old;
+    bool had = RegGetValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", RRF_RT_REG_DWORD, NULL, &old, &bytes) == ERROR_SUCCESS;
+    DWORD one = 1;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &one, sizeof one);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    if (launch_app(&pi)) {
+        HWND ov = NULL;
+        for (int i = 0; i < 300 && !(ov && IsWindowVisible(ov)); i++) { ov = find_overlay_of(pi.dwProcessId); pump(10); }
+        SetCursorPos(50, 600);
+        continuation_in(NULL, "Edit", ov);
+        continuation_in(L"--richedit", "RICHEDIT50W", ov);
+        continuation_in(L"--d2d", "RichEditD2DPT", ov);
+        HWND tray = NULL;
+        while ((tray = FindWindowExW(NULL, tray, L"LangSwitch.Tray", NULL)) != NULL) {
+            DWORD p = 0;
+            GetWindowThreadProcessId(tray, &p);
+            if (p == pi.dwProcessId) break;
+        }
+        if (tray) PostMessageW(tray, WM_CLOSE, 0, 0);
+        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+        CloseHandle(pi.hProcess);
+    } else {
+        CHECK(!"LangSwitch.exe did not start");
+    }
+    if (had) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode", REG_DWORD, &old, sizeof old);
+    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\LangSwitch", L"SmartMode");
+}
+
 int wmain(int argc, wchar_t **argv) {
     if (argc >= 3 && wcscmp(argv[1], L"--target") == 0)
         return run_target(argv[2], argc >= 4 ? argv[3] : NULL);
@@ -1178,6 +1352,7 @@ int wmain(int argc, wchar_t **argv) {
     RUN(edit_typing_produces_win_events);
     RUN(real_app_lifecycle_and_measurements);
     RUN(real_app_correction);
+    RUN(typing_continues_after_correction);
     printf("%-44s NOT RUN (needs an elevated target; see docs)\n", "elevated_target_is_refused_safely");
     g_not_run++;
     printf("\n%d not run\n", g_not_run);
