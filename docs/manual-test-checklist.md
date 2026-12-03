@@ -44,9 +44,30 @@ language > Language & region), LangSwitch.exe started from any folder.
 | 27 | Right-click correction (Notepad, Win11) | Type `sghl lk` on English, select, right-click FA | Text becomes سلام من, layout FA, focus stays | NOT RUN |
 | 28 | Ctrl+Alt+Space | Select wrong-layout text, press the shortcut | Corrected to the other language; layout switched | NOT RUN |
 | 29 | Ctrl+Alt+Backspace | Right after 28 | Original text and layout back | NOT RUN |
-| 30 | Smart suggestion | Tray > Smart Correction > Suggestions; in Notepad type `sghl lk nhvl thvsd ld k,dsl ` | One suggestion in the island; text untouched until Apply; one undo step | NOT RUN |
+| 30 | Smart suggestion | Settings > Correction > Suggestions Only; in Notepad type `sghl lk nhvl thvsd ld k,dsl ` | One suggestion in the island; text untouched until Apply; one undo step | NOT RUN |
 | 31 | Dismiss | Dismiss a suggestion, keep typing | The same text is not suggested again | NOT RUN |
 | 32 | Unsupported editors | Shortcut in Edge, Telegram, VS Code, Word | "Not supported in this app"; nothing changes | NOT RUN |
 | 33 | Password field | Shortcut in a password box | Refused; nothing read | NOT RUN |
-| 34 | Pause for app | Tray > Pause Smart Correction for notepad.exe | No suggestions in Notepad; others unaffected | NOT RUN |
-| 35 | Shortcut conflict | Another app owns Ctrl+Alt+Space | Tray menu notes the shortcut is in use; right-click still works | NOT RUN |
+| 34 | Exclude an app | Settings > Applications > Exclude (with Notepad in front before opening settings) | No suggestions in Notepad; others unaffected | NOT RUN |
+| 35 | Shortcut conflict | Another app owns Ctrl+Alt+Space | Settings > Shortcuts shows the shortcut is in use; right-click still works | NOT RUN |
+| 36 | Typing after EN->FA | Notepad: type `hello sghl`, select `sghl`, Ctrl+Alt+Space, keep typing Persian `lk` | `hello سلام من`: one space, nothing overwritten, caret at the end | NOT RUN |
+| 37 | Typing after FA->EN | Type Persian-layout `hello` as `اثممخ`, correct, keep typing ` world` in English | `hello world`; no merged words | NOT RUN |
+| 38 | Persian RTL caret | In Win11 Notepad, Persian sentence, correct a word in the middle | Caret right after the corrected word; next letters go there | NOT RUN |
+| 39 | Undo with separator | Ctrl+Alt+Backspace right after 36 | Original text, no extra space, caret back | NOT RUN |
+| 40 | Idle island | Look at the top of the screen | Small 68x26 island, active language only, translucent | NOT RUN |
+| 41 | Browser tabs under the island | Maximize Edge or Chrome; click, middle-click (close) and drag a tab that lies under the idle island | Each action reaches the browser exactly once; the island does not open | NOT RUN |
+| 42 | Title bar under the island | Drag a maximized window's title bar starting under the island | The window drags; the island stays idle | NOT RUN |
+| 43 | Quick pass | Move the pointer across the island without stopping | The island does not open | NOT RUN |
+| 44 | Deliberate hover | Rest the pointer on the island about half a second | It opens (208x46 for two layouts) with the settings button; layouts switch on click | NOT RUN |
+| 45 | Leave | Move away from the open island | Clicks pass through at once; it collapses after about 250 ms | NOT RUN |
+| 46 | Activation methods | Settings > Behavior: try Instant, Alt + Hover, Keyboard Shortcut Only (Ctrl+Alt+I) | Each behaves as described on the page | NOT RUN |
+| 47 | Label centering | Compare EN and FA in idle and open islands at 100%, 150%, 200% | Labels optically centered in their pills | NOT RUN |
+| 48 | Settings window | Click the settings button on the open island; press Ctrl+Alt+O | One window opens, comes forward again on repeat, closing it keeps CSL running | NOT RUN |
+| 49 | Appearance live | Change scale, opacities, theme and position | Preview and the real island update at once; position Top Left/Center/Right correct on each monitor | NOT RUN |
+| 50 | Shortcut editor | Record a new manual correction shortcut; try Ctrl+C and an in-use combination | Valid one works at once; invalid or in-use ones are refused with a message and the old one keeps working | NOT RUN |
+| 51 | Persistence | Change settings, exit from the tray, start again | Everything restored; `%LOCALAPPDATA%\CSL\settings.ini` holds no text | NOT RUN |
+| 52 | Reset | Settings > General > Reset, confirm | Defaults back, Start with Windows off, keyboards and Windows settings untouched | NOT RUN |
+| 53 | Quiet Mode | Pause for 15 minutes | No suggestions; switching and manual correction work; resumes by itself | NOT RUN |
+| 54 | Hidden island | Ctrl+Alt+H | Island hidden, suggestions paused; Ctrl+Alt+O still opens settings; Ctrl+Alt+H shows it again | NOT RUN |
+| 55 | Tray | Right-click the tray icon | Only Show/Hide Dynamic Island and Exit | NOT RUN |
+| 56 | DPI and monitors | 100-200% scaling, two monitors, negative coordinates, plug/unplug | Island and settings window crisp and placed inside the work area | NOT RUN |

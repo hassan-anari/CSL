@@ -9,15 +9,15 @@ wrong layout.
 
 
 Screen captures of the real `LangSwitch.exe` on the GitHub Actions Windows desktop (100% scale,
-Segoe UI, default blue accent, dark theme; four layouts enabled):
+default blue accent, dark theme, four layouts enabled):
 
-| Collapsed, EN | Collapsed, FA | Expanded (hover) |
+| Idle, EN | Idle, FA | Open (deliberate hover) |
 |---|---|---|
-| ![collapsed EN](docs/images/app-collapsed-en.png) | ![collapsed FA](docs/images/app-collapsed-fa.png) | ![expanded](docs/images/app-expanded-fa.png) |
+| ![idle EN](docs/images/app-idle-en.png) | ![idle FA](docs/images/app-idle-fa.png) | ![open](docs/images/app-expanded-fa.png) |
 
-| Smart suggestion, one aggregated phrase | Mixed-language preview | Result after Apply |
+| Smart suggestion, one aggregated phrase | Correction feedback | Settings |
 |---|---|---|
-| ![suggestion](docs/images/app-suggestion-aggregated.png) | ![mixed](docs/images/app-suggestion-mixed.png) | ![result](docs/images/app-after-apply.png) |
+| ![suggestion](docs/images/app-suggestion-aggregated.png) | ![feedback](docs/images/app-result-corrected.png) | ![settings](docs/images/settings-page-appearance.png) |
 
 - Pure C99, [CUI](https://github.com/yappologistic/CUI) for drawing and interaction, Win32 for
   everything else. No C++, .NET, runtimes, network access, hooks or injected code.
@@ -27,26 +27,51 @@ Segoe UI, default blue accent, dark theme; four layouts enabled):
 ### Download
 
 Every CI run on the `feature/langswitch` branch uploads the artifact **LangSwitch-Windows-x64**
-(`LangSwitch.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `SHA256SUMS.txt`) on the
+(`LangSwitch.exe`, `README.md`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `LICENSE-Vazirmatn.txt`,
+`LICENSE-Hugeicons.txt`, `SHA256SUMS.txt`) on the
 run's page under *Actions*. GitHub delivers artifacts as a zip, so the download is the portable
 package. The executable is **unsigned**: Windows SmartScreen may warn on first start
 (*More info > Run anyway*). Check the hash against `SHA256SUMS.txt`.
 
 ### Use
 
-- The island hangs from the top edge of the screen and shows the active language. Hover it to
-  expand all layouts; it collapses about 200 ms after the pointer leaves.
+- The idle island hangs from the top edge of the screen and shows only the active language. It
+  is **click-through**: clicks, middle-clicks and drags on browser tabs or title bars under it
+  reach the application exactly as if the island were not there.
+- **Rest the pointer** on it for about half a second (Delayed Hover) to open it; passing over it,
+  pressing a mouse button or dragging across it never opens it. Once open it shows every layout
+  and a settings button; it stops taking input the moment the pointer leaves and collapses after
+  250 ms. Other activation methods (Instant Hover, Alt + Hover, Keyboard Shortcut Only) are in
+  Settings > Behavior.
 - **Left-click** a segment to switch the focused application to that layout. The highlight moves
   only after Windows reports the new layout.
 - **Right-click** EN or FA to correct the selected text to English or Persian, then switch to that
-  layout. **Ctrl+Alt+Space** does the same for the other language of the selection.
+  layout. **Ctrl+Alt+Space** does the same for the other language of the selection. After a
+  correction the caret sits right after the corrected text with one space (if you were at the end
+  of what you typed), so you can keep typing.
 - **Ctrl+Alt+Backspace** undoes the last correction (within 2 minutes, if the corrected text is
-  still exactly as written).
-- **Smart Correction** (tray menu, off by default): *Suggestions* shows one suggestion in the
-  island when what you typed reads as wrong-layout text; nothing changes until you press Apply.
-  *Automatic* is locked (see Correction accuracy). *Pause Smart Correction for <app>* turns it off
-  for one application.
-- Tooltips appear only for layouts whose short labels are ambiguous (EN1, EN2).
+  still exactly as written): text, space and caret.
+- **Smart Suggestions** (Settings > Correction, off for a new installation): after a typing pause
+  one suggestion appears in the island; nothing changes until you press Apply (or Ctrl+Alt+Enter;
+  Ctrl+Alt+Escape dismisses). *Automatic* is locked (see Correction accuracy).
+- **Settings**: the settings button on the open island, or **Ctrl+Alt+O**. **Ctrl+Alt+I** opens the
+  island, **Ctrl+Alt+H** hides or shows it. All shortcuts can be changed in Settings > Shortcuts.
+- The tray icon has only *Show/Hide Dynamic Island* and *Exit*.
+
+### Settings
+
+Seven pages: **General** (Start with Windows, Show Dynamic Island, Reset), **Appearance** (live
+preview drawn by the real island renderer, interface scale 75-150%, idle and active opacity,
+System/Light/Dark theme, the Windows accent, Vazirmatn, Top Left/Center/Right position),
+**Behavior** (activation method and delay, collapse delay, idle click-through, drag protection,
+animations and their duration, correction feedback, Quiet Mode), **Correction** (Off / Suggestions
+Only / Automatic - Locked, suggestion delay, trailing space, supported languages, privacy),
+**Shortcuts** (recorder per action with conflict checks and reset), **Applications** (the
+application you came from and whether it is supported, exclusion list), **About** (version,
+build, licenses, limitations). Changes apply at once and are saved automatically to
+`%LOCALAPPDATA%\CSL\settings.ini` (versioned, written atomically, debounced; a malformed file
+falls back to defaults). The first run takes over the previous version's smart mode and paused
+applications; a locked Automatic becomes Suggestions Only.
 
 ### Correction (English and Persian only)
 
@@ -94,27 +119,36 @@ The change: CUI's software renderer cleared the frame with an opaque background
 transparency, so the clear now keeps the theme background's alpha. With CUI's default opaque
 backgrounds the output is identical. This is a candidate for an upstream pull request.
 
-How it is used: one `cui_canvas` is the capsule; CUI reports hover, press and click, measures
-and rasterizes the Segoe UI labels (loaded from `%WINDIR%\Fonts`), draws the rounded shapes, and
-runs the two springs (`cui_animate_spring`) for the hover fade and the sliding accent pill.
+How it is used: one `cui_canvas` is the island; CUI reports hover, press and click, measures,
+shapes and rasterizes the embedded Vazirmatn labels and Hugeicons, draws the rounded shapes, and
+runs the springs (`cui_animate_spring`) for opening, the sliding accent pill and the correction
+surface. The settings window uses CUI's components (navigation, switches, sliders, segmented
+controls, radio buttons, the shortcut recorder, dialogs) with CUI's accent tokens set to the
+Windows accent.
 `cui_needs_redraw` decides when another frame is needed; otherwise nothing is drawn.
 
 ### How it works
 
-**Island.** Collapsed: 70 x 30 DIP, active language on an accent pill, lower corners radius 20.
-Expanded: 162 x 46 DIP for two layouts (padding 7, segments 32 high, radius 16, container
-radius 23), wider for more. Segoe UI Semibold 14. A CUI spring drives the 220 ms expansion and
-the accent pill; an explicit state machine (`ls_island_step`) handles the collapse delay,
-re-entry during collapse and the correction states.
+**Island.** Idle: 68 x 26 DIP, 65% opacity, the active language on an accent pill. Open: 208 x 46
+DIP for two layouts (padding 7, segments 77 x 32, gap 4, a 32 DIP settings button), 97% opacity,
+wider for more layouts; all lengths times the interface scale. Lower corners fully round, top
+corners square against the screen edge. Type: Vazirmatn (embedded; Regular body, Medium
+controls, SemiBold labels, Bold headings); labels are centered on the font's cap height (OS/2
+sCapHeight), so EN and FA sit on the optical center at every size. Icons: a 39-glyph subset of
+Hugeicons Stroke Rounded, also mapped to the codepoints CUI's own components use. A CUI spring
+drives the 180 ms opening and the accent pill; an explicit state machine (`ls_island_step`)
+handles activation, delays, drag protection and the correction surfaces.
 
-**Window (non-activating, transparent).** CUI's `cui_app` window layer creates normal, activating
-windows with an OpenGL or D3D swap chain, which cannot be a per-pixel layered window. LangSwitch
-therefore hosts CUI's core in a narrow Win32 window of its own (`src/window.c`): `WS_POPUP` with
-`WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, no owner, shown with
-`SW_SHOWNOACTIVATE`, moved with `SWP_NOACTIVATE`, answering `WM_MOUSEACTIVATE` with
-`MA_NOACTIVATE`. Clicking it never activates it, so the application you type in keeps the
-foreground and its caret; focus is never "restored" afterwards because it never moves.
-`WS_EX_TOOLWINDOW` keeps it off the taskbar and out of Alt+Tab.
+**Window (non-activating, click-through when idle).** CUI's `cui_app` window layer creates
+normal, activating windows with an OpenGL or D3D swap chain, which cannot be a per-pixel layered
+window. LangSwitch therefore hosts CUI's core in a narrow Win32 window of its own
+(`src/window.c`): `WS_POPUP` with `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+WS_EX_TOPMOST`, never activated. While the island is idle the window also has
+`WS_EX_TRANSPARENT`: Windows does not hit test it at all, so input goes to the window underneath
+natively and exactly once (nothing is intercepted, replayed or hooked). Opening is decided from
+bounded polling of `GetCursorPos` and `GetAsyncKeyState` (30 ms near the island, 120 ms
+elsewhere); only then does the window take input, inside its region. Input ownership never
+changes while a mouse button is held.
 
 **Rendering.** CUI's software renderer draws premultiplied BGRA into a DIB section and
 `UpdateLayeredWindow(ULW_ALPHA)` composites it. Pixels outside the capsule have alpha 0, so the
@@ -153,13 +187,17 @@ re-read then. Light/dark follows `SystemUsesLightTheme`; high contrast (`SPI_GET
 switches to opaque system colors; "Animation effects" off (`SPI_GETCLIENTAREAANIMATION`) makes all
 motion snap. If WinRT is unavailable, the DWM colorization color is used.
 
-**Placement.** Per-monitor-v2 DPI aware (manifest). The capsule sits 12 DIP below the top of the
-work area of the foreground window's monitor (the primary when there is none or the desktop is
-focused), re-placed on foreground, display, work-area, DPI and resume changes. Sizes at 100%:
-height 34, two layouts 112 wide, radii 17/13, padding 4, gap 2, Segoe UI Semibold 12.
+**Placement.** Per-monitor-v2 DPI aware (manifest). The island hangs from the top of the work
+area of the foreground window's monitor (the primary when there is none), centered exactly or
+24 DIP from the left or right edge, re-placed on foreground, display, work-area, DPI and resume
+changes. The interface scale applies on top of the DPI scale.
+
+**Settings window.** An ordinary window on the same thread and message loop as the island, with
+its own CUI context and software renderer, created when it opens and destroyed when it closes;
+the island stays non-activating. One instance; closing it never exits CSL.
 
 **Tray and startup (`src/tray.c`).** `Shell_NotifyIcon` (v4), re-added on `TaskbarCreated` after
-Explorer restarts, removed on exit. Start with Windows writes a quoted path to
+Explorer restarts, removed on exit; the menu has only Show/Hide and Exit. Start with Windows (Settings > General) writes a quoted path to
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LangSwitch` and deletes it when unticked. A
 named mutex (`Local\…`) keeps one instance; a second start asks the first to show and exits.
 
@@ -169,10 +207,10 @@ named mutex (`Local\…`) keeps one instance; a second start asks the first to s
 
 | Suite | What it checks |
 |---|---|
-| `logic` | labels, expanded and collapsed geometry, hit testing, DPI rounding 100-200%, top-edge placement incl. negative coordinates, the island state machine (delay, re-entry, hidden, correction states), contrast, startup command |
-| `ui` | the real island drawn by CUI's software renderer at 5 DPI levels: transparent corners, nothing drawn outside the window region in any animation frame, centering, expansion timing, collapse delay, re-entry, idle with no timers, accent, light/dark, high contrast, reduced motion, clicks and right-clicks, suggestion and result surfaces, shaped Persian (joining, ZWNJ) |
+| `logic` | labels, idle and open geometry at every interface scale, hit testing, DPI rounding 100-200%, top left/center/right placement incl. negative coordinates, the interaction state machine (every activation method, dwell never accumulating, presses and drags cancelling, ownership frozen mid-gesture, click-through off, suggestion and feedback), font metric parsing, the settings model (defaults, validation, locked Automatic, shortcut rules, INI round trip, malformed and unknown input, Quiet Mode), contrast, startup command |
+| `ui` | the real island drawn by CUI's software renderer with the embedded Vazirmatn and Hugeicons, at 5 DPI levels and 3 interface scales: optical label centering, idle/open opacity, quick pass, deliberate dwell, press and drag protection, activation methods, collapse and re-entry, settings button, suggestion surface with right-aligned Persian, feedback, typography weights and shaping, every icon; the settings window's seven pages in light and dark at 5 DPI levels, live preview, navigation and switches by click |
 | `correct` | layout tables, mapping in both directions and all four layouts, Unicode, lexicon, normalization, protected patterns, every example of the specification, manual and smart decisions |
-| `native` | real processes and windows: everything from Phase 1, plus manual correction (single word, multi-line, mixed, reverse direction), refusals (empty, unchanged text, changed selection, changed text, focus change, password, read-only), smart suggestion and stale-span refusal, Instant Undo, and the real `LangSwitch.exe`: shortcut correction, undo, typed smart suggestion applied with one click, preview dismissed, classic Notepad, memory and CPU with smart correction on |
+| `native` | real processes, windows and input: Phase 1-3 behavior, typing continuation after correction in Edit and RichEdit, the real `LangSwitch.exe` with an application under the island (quick click, middle click, right click, double click and drag reach it exactly once; deliberate hover opens; CSL's own clicks; click-through restored), settings window opened from the island's button and Ctrl+Alt+O (one instance, focus, size, every page captured, closing keeps CSL running), Ctrl+Alt+H with persistence, first-run migration, malformed settings file, saved scale and position applied, memory and CPU |
 | `keymap_dump` | regenerates the layout tables from Windows (data tool) |
 | `accuracy_dev`, `accuracy_test` | the independent accuracy evaluation (docs/accuracy-report.md) |
 
@@ -214,8 +252,10 @@ See the pull request for the measured values of the final CI run (size, memory, 
 - **Smart observation** relies on the control's out-of-context WinEvents (value and caret
   changes); controls that do not send them get no suggestions.
 - **Automatic correction** is locked: it did not pass its accuracy gate.
-- **Executable size** grew past the Phase 1 target of 1 MB because the 1.85 MB lexicon is
-  embedded (resource, mapped on demand).
+- **Executable size** is about 2.9 MB: the 1.85 MB lexicon and the four Vazirmatn weights
+  (0.49 MB) are embedded (resources, mapped on demand). The package target is under 5 MB.
+- **Settings while recording a shortcut**: CSL's global shortcuts pause until the recorder
+  finishes, so the combination reaches the recorder.
 
 ### Manual verification
 
@@ -236,8 +276,10 @@ read text, within these limits:
 - Never: password fields, read-only or unknown controls, keystroke recording (no keyboard hooks),
   the clipboard, screen capture or OCR, other processes' memory.
 - Text is kept only in memory: the current transaction, and the last correction for undo (120 s,
-  cleared on session lock). Nothing is written to disk or logs. Preferences store only the mode and
-  paused application names (HKCU\Software\LangSwitch).
+  cleared on session lock). Nothing is written to disk or logs. Preferences
+  (`%LOCALAPPDATA%\CSL\settings.ini`) store only choices, shortcuts and excluded executable
+  names, never text, clipboard contents or history.
+- The pointer position is read only to decide whether to open the island; it is not stored.
 
 ### License
 

@@ -68,6 +68,8 @@ typedef struct ls_settings_state {
     char app_error[96];
     ls_island preview_idle, preview_open;
     bool inited;
+    int drawn_page;                       /* page of the last frame */
+    int settle;                           /* frames still owed after a page change */
 } ls_settings_state;
 
 #define LS_SETTINGS_W_DIP   760.0f

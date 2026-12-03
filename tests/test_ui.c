@@ -1220,6 +1220,29 @@ TEST(settings_navigation_by_click) {
     h_free(&x.h);
 }
 
+/* After a page change the host draws only while CUI asks for frames: no stale highlight may remain. */
+TEST(settings_page_change_leaves_no_stale_highlight) {
+    sharness x;
+    CHECK(s_init(&x, true));
+    for (int i = 0; i < 10; i++) s_frame(&x, 1.0f);
+    int stale = 0;
+    for (int p = 1; p < LS_PAGE_COUNT; p++) {
+        x.st.page = p;
+        s_frame(&x, 1.0f);
+        for (int i = 0; i < 240 && cui_needs_redraw(x.h.ui); i++) s_frame(&x, 1.0f);
+        /* every other nav row matches the empty sidebar below the list */
+        const unsigned char *bg = h_px(&x.h, 180, 420);
+        for (int q = 0; q < LS_PAGE_COUNT; q++) {
+            if (q == p) continue;
+            float y = 88 + 34.0f * (float)q;
+            const unsigned char *c = h_px(&x.h, 180, y);
+            if (abs(c[0] - bg[0]) > 6 || abs(c[1] - bg[1]) > 6 || abs(c[2] - bg[2]) > 6) { stale++; printf("    page %d: row %d still highlighted\n", p, q); }
+        }
+    }
+    CHECK(stale == 0);
+    h_free(&x.h);
+}
+
 TEST(settings_switch_click_changes_the_setting) {
     sharness x;
     CHECK(s_init(&x, false));
@@ -1300,6 +1323,7 @@ int main(int argc, char **argv) {
     RUN(settings_window_at_every_dpi);
     RUN(settings_reset_confirmation_and_locked_automatic);
     RUN(settings_navigation_by_click);
+    RUN(settings_page_change_leaves_no_stale_highlight);
     RUN(settings_switch_click_changes_the_setting);
     RUN(hotkey_combo_mapping);
     return TEST_SUMMARY();

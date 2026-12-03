@@ -683,4 +683,9 @@ void ls_settings_frame(cui_ctx *ui, const ls_settings_info *info, ls_settings_st
         }
     }
     out->recording = rec;
+    /* CUI drops a navigation highlight only after its item has been unselected for
+     * two frames; a page change therefore owes a few more frames even when nothing
+     * else animates (otherwise a stale highlight stays on screen). */
+    if (st->page != st->drawn_page) { st->drawn_page = st->page; st->settle = 3; }
+    if (st->settle > 0) { st->settle--; cui_request_redraw(ui); }
 }
