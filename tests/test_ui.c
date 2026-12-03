@@ -1047,7 +1047,7 @@ TEST(hugeicons_resource_has_every_role) {
                             LS_ICON_RESET, LS_ICON_VISIBILITY, LS_ICON_HIDDEN, LS_ICON_STARTUP, LS_ICON_WARNING, LS_ICON_CHEVRON_DOWN,
                             LS_ICON_CHEVRON_RIGHT, LS_ICON_SEARCH, LS_ICON_ADD, LS_ICON_REMOVE, LS_ICON_EXTERNAL_LINK, LS_ICON_MAGIC,
                             LS_ICON_TRANSLATE, LS_ICON_PAUSE };
-    CHECK((int)(sizeof icons / sizeof icons[0]) == LS_ICON_COUNT);
+    { volatile int n_icons = (int)(sizeof icons / sizeof icons[0]); CHECK(n_icons == LS_ICON_COUNT); }
     for (int i = 0; i < LS_ICON_COUNT; i++) {
         cui_text_metrics m = cui_measure_text(h.ui, h.icons, 20, icons[i], (int)strlen(icons[i]));
         CHECK_NEAR(m.width, 20, 0.5);                           /* every glyph present, one em wide */
